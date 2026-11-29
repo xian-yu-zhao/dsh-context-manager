@@ -1,4 +1,4 @@
-# Contributing & maintaining dsh-context-manager
+# Contributing & maintaining @xian-yu-zhao/dsh-context-manager
 
 Maintainer-facing notes. Users only need the [README](README.md); deep mechanics are in [docs/DETAIL.md](docs/DETAIL.md) / [DETAIL.zh.md](docs/DETAIL.zh.md).
 
@@ -12,7 +12,7 @@ Maintainer-facing notes. Users only need the [README](README.md); deep mechanics
 | `cordis.patch.yml` | Inserts one plugin row into the profile patch |
 | `locale/*.json` | Plugin-manager / detail-page titles, descriptions, doc paths |
 | `docs/DETAIL*.md`, `docs/preview.svg` | Detail-page docs (single text-free preview) |
-| `test/*.test.mjs` | 69 zero-dependency `node:test` cases |
+| `test/*.test.mjs` | 73 zero-dependency `node:test` cases |
 
 **About `@deepseek-ai/*` imports:** the Host needs internal helpers of `@deepseek-ai/dsh-session`. With `link:` installs the real path is outside the profile, so a bare import fails with `ERR_MODULE_NOT_FOUND`; the plugin first tries a bare import, then builds an absolute asar URL from `process.argv[2]` (Host cwd) — the same URL resolves to the same module instance, which the Session private brand check requires.
 
@@ -24,7 +24,7 @@ node --check index.js
 node --check client.js
 node --check core.js
 
-# Tests: 69 zero-dependency cases, built-in modules only
+# Tests: 73 zero-dependency cases, built-in modules only
 node --test "test/*.test.mjs"
 ```
 
@@ -33,26 +33,29 @@ node --test "test/*.test.mjs"
 | `test/core.test.mjs` | 24 |
 | `test/batch.test.mjs` | 19 |
 | `test/surface.test.mjs` | 26 |
+| `test/package.test.mjs` | 4 |
+
+`test/package.test.mjs` pins the release identity: the `cordis.patch.yml` `name` must equal `package.json` `name` (scope included), the version is plain semver, and the `files` whitelist covers every runtime entry that actually exists — so a rename cannot ship half-done.
 
 Coverage: `planDeletion` tool-group linkage, `deletedFromSurface`, `foldSurface` (including malformed surfaces missing `seq`), `turnsFromSurface`, `planClean` protection/ordering, `formatCleanPlan` dry-run preview (gap and preview limits), CJK-aware token pricing (`isCjkCodePoint` / `estimateTextTokens`), `formatBatches` one-row-per-batch grouping, `undo-batch` selection (including ambiguous-prefix rejection), recall pointers and tombstone projection.
 
 Client edits need a page refresh (F5) or app restart; Host edits need a bundle reinstall:
 
 ```text
-plugin_manager remove_bundle   target=dsh-context-manager
+plugin_manager remove_bundle   target=@xian-yu-zhao/dsh-context-manager
 plugin_manager install_bundle  target=link:<插件目录>
 ```
 
 ## Publishing (maintainers)
 
-`publishConfig` pins `registry.npmjs.org` + `access: public`; `files` covers runtime files, locales, icon and `docs/`.
+`publishConfig` pins `registry.npmjs.org` + `access: public` (required for scoped packages); `files` covers runtime files, locales, icon and `docs/`.
 
 ```bash
-npm publish          # publish dsh-context-manager@<version>
+npm publish --access public   # publish @xian-yu-zhao/dsh-context-manager@<version>
 git push origin main
 ```
 
-Order: bump `package.json` → update `CHANGELOG.md` → syntax check → normalize README per the `dsh-plugin-readme` skill → `npm publish` → tag / upload tgz to Release → push GitHub. The `npm-publish-sop` skill covers the interactive 2FA/OTP flow.
+Order: bump `package.json` → update `CHANGELOG.md` → syntax check + tests → normalize README per the `dsh-plugin-readme` skill → `npm publish --access public` → tag / upload tgz to Release → push GitHub. The `npm-publish-sop` skill covers the interactive 2FA/OTP flow. The scope must match the npm account/org that owns it (`@xian-yu-zhao`); publishing a scope you do not own fails with `E404`/`E403`.
 
 ## Plugin market listing
 
@@ -61,7 +64,7 @@ DSH's market (**Plugins → Discover**) has **no official index** — it only re
 1. Sidebar **Plugins** → **Experimental plugins** → **Custom plugin indexes** → **Discover** → **Add index source**, paste the URL.
 2. Search `context manager`; Install passes the index's `name@version` to the same `installBundle`.
 
-To be listed, open a PR adding only `data/plugins/xian-yu-zhao__dsh-context-manager.yml` from [`market/awesome-dsh-plugin.yml`](market/awesome-dsh-plugin.yml):
+To be listed, open a PR adding only `data/plugins/xian-yu-zhao__dsh-context-manager.yml` from [`market/awesome-dsh-plugin.yml`](market/awesome-dsh-plugin.yml). The listing names the GitHub repository (unchanged by the npm rename); the npm install spec is `@xian-yu-zhao/dsh-context-manager`.
 
 ```yaml
 url: https://github.com/xian-yu-zhao/dsh-context-manager

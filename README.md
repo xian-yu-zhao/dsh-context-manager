@@ -1,10 +1,10 @@
-# dsh-context-manager
+# @xian-yu-zhao/dsh-context-manager
 
 A DSH (DeepSeek Harness) plugin that adds a **Context manager** entry to the session title bar: remove model-context messages one by one or whole conversation turns — and restore them later. The original session log, chat history, and audit ledger are always preserved.
 
 *中文定位：在会话标题栏增加「上下文管理」入口，按条或按整轮移除模型上下文，之后还能恢复；原始会话日志、聊天记录与审计数据始终保留。*
 
-- Package: `dsh-context-manager` · Version: `1.7.4` · License: MIT
+- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.8.0` · License: MIT
 - Type: Cordis bundle (Host half + Web Client half), plain JavaScript, **no build step, no third-party dependencies**
 - Compatible with DSH `0.2.1-rc.2` and above (`0.2.2-rc.5` verified)
 
@@ -20,23 +20,24 @@ Long sessions accumulate error logs, pasted code, failed instructions, verbose t
 
 | Source | `target` value | Notes |
 |--------|----------------|-------|
-| npm (primary) | `dsh-context-manager@1.7.4` | Published on [npm](https://www.npmjs.com/package/dsh-context-manager); omit the version to take `latest` |
+| npm (primary) | `@xian-yu-zhao/dsh-context-manager@1.8.0` | Published on [npm](https://www.npmjs.com/package/@xian-yu-zhao/dsh-context-manager) with `access: public`; omit the version to take `latest` |
 | GitHub | `github:xian-yu-zhao/dsh-context-manager` | Same code straight from the repo; use when the registry is unreachable |
-| Local tgz | `file:C:\path\to\dsh-context-manager-1.7.4.tgz` | Release asset / `npm pack` |
+| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-1.8.0.tgz` | Release asset / `npm pack` |
 | Local dir | `link:C:\path\to\dsh-context-manager` | Dev install; reinstall to pick up Host edits |
 
 Refresh the Web page (F5) or restart after installing — a list icon appears on the right of the session title bar.
 
-Migrating from the deprecated `dsh-message-manager` (1.5.0):
+Migrating from the deprecated `dsh-message-manager` (1.5.0) or from the unscoped `dsh-context-manager` (≤1.7.4):
 
 ```text
 plugin_manager remove_bundle target=dsh-message-manager
-plugin_manager install_bundle target=dsh-context-manager@1.7.4
+plugin_manager remove_bundle target=dsh-context-manager
+plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.8.0
 ```
 
-The new version still recognizes old tombstones (`kind: message-manager`) and queued records (`plugin:message-manager/pending` / `ack`) — no log cleanup needed. The npm registry carries the full release line (`latest` = `1.7.4`); because npm forbids republishing a version, every fix ships under a new patch number, so install the version shown above or omit it to take `latest`. All sources install the same bundle id `include:context-manager` — pick one, do not install twice.
+The bundle id stays `include:context-manager` and the session log format is unchanged, so old tombstones (`kind: message-manager`) and queued records (`plugin:message-manager/pending` / `ack`) are read as before — no log cleanup needed. The unscoped `dsh-context-manager` is deprecated on npm in favour of the scoped package, which is the canonical release line (`latest` tracks the current version; npm forbids republishing a version, so fixes always ship under a new number). All sources install the same bundle — pick one, do not install twice.
 
-**中文说明：** 任选来源安装，**npm 是主渠道**（`latest` 即表格里的 `1.7.4`），GitHub / tgz / 本地目录是同一份代码的备用来源；旧包 `dsh-message-manager` 已弃用，remove 旧包 + install 新包即可，旧日志照常识别。npm 不允许同版本重发，修复一律以补丁号发布，装表格里的版本或省略版本号取 `latest` 即可；同一插件 id 只装一份。
+**中文说明：** 任选来源安装，**npm 作用域包是主渠道**（`@xian-yu-zhao/dsh-context-manager`，`latest` 即表格里的 `1.8.0`），GitHub / tgz / 本地目录是同一份代码的备用来源。从 `dsh-message-manager`（1.5.0）或无作用域的 `dsh-context-manager`（≤1.7.4）迁移：先 remove 旧包再 install 作用域包。bundle id 仍是 `include:context-manager`、日志格式未变，旧墓碑与排队记录照常识别，无需清理日志。无作用域包已在 npm 标记 deprecated，以作用域包为准；同一插件 id 只装一份。
 
 ## Requirements
 
@@ -99,7 +100,7 @@ Tool parameters: `seqs` (message / turn / record seq per action), `start` / `end
 | `dsh-context-redline` | Migrate to a zero-history session + handoff | No migration; unload into a searchable archive (recall by seq) |
 | `@sulytwelve/dsh-context-manager` and `dsh-memory` | Cross-session memory | No cross-session memory |
 
-Same-name plugins are not us — the package is `dsh-context-manager` ([xian-yu-zhao/dsh-context-manager](https://github.com/xian-yu-zhao/dsh-context-manager)). **A scalpel, not a compressor and not a memory store.**
+Same-name plugins are not us — the canonical package is `@xian-yu-zhao/dsh-context-manager` ([xian-yu-zhao/dsh-context-manager](https://github.com/xian-yu-zhao/dsh-context-manager)); `@sulytwelve/dsh-context-manager` is a different plugin. **A scalpel, not a compressor and not a memory store.**
 
 Two limits worth knowing up front: deleted messages **still appear in chat history** (the dialog and later model requests use the current surface), and restoring an assistant message appends a copy at the end rather than back in place. Full list below.
 
@@ -115,6 +116,7 @@ Recall pointers, audit-ledger fields, the local-compaction contract, token-estim
 
 ## Changelog
 
+- `1.8.0` — Package renamed to the scoped `@xian-yu-zhao/dsh-context-manager` (published with `access: public`); the unscoped `dsh-context-manager` is deprecated in favour of it. Install target change only: bundle id `include:context-manager` and the session log format are untouched, so upgrading is remove + install, not a data migration. Docs: install targets, boundaries and maintainer notes follow the scope; the plugin-detail copy (zh/en) matches the CJK-aware estimate; a consistency test now pins the bundle patch name to the `package.json` name. No runtime change.
 - `1.7.4` — Patch: the dialog's estimate hints (zh + en) now describe the CJK-aware pricing instead of claiming CJK/JSON are underpriced. No functional change.
 - `1.7.3` — `clean --dry-run` preview (lists the seqs + estimated tokens a confirmed clean would remove; nothing deleted, no ledger entry); `/ctxmgr batches` now reads one row per batch (`排队中 → 成功`) and totals the batch's landed records while the log stays append-only; a queued `clean` is recorded as `clean` (not `delete`); CJK-aware token estimate (ASCII 4 chars/token, CJK / full-width ≈1 token per char). Docs: README rewritten in the English-led house style, `CONTRIBUTING.md` added, DETAIL docs expanded.
 - `1.7.2` — `compact` unbalanced errors translated into Chinese with actionable hints; ledger full-scans the session log.

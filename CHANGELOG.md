@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.0
+
+- 变更（发布）：包名改为作用域包 `@xian-yu-zhao/dsh-context-manager`，以 `access: public` 公开发布。无作用域的旧包 `dsh-context-manager` 在 npm 标记为 deprecated 并指向本包。安装目标随之变化：`plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.8.0`；bundle id 仍是 `include:context-manager`，会话日志格式、墓碑与排队记录完全不变，升级只需「remove 旧包 + install 新包」，不需要迁移任何数据。
+- 变更（打包）：`cordis.patch.yml` 的 `name` 跟随包名改为作用域名，避免 profile 里同名插件出现两条行。
+- 文档：README 的 Package 行、安装来源表、迁移段落、同类边界与 Changelog 全部改为作用域口径；`CONTRIBUTING.md` 的发布、重载与市场说明同步。
+- 文档：插件详情页文案（`locale/zh.json` / `locale/en.json`）里的 token 估算说明改为 CJK 感知口径（ASCII 按 4 字符 ≈ 1 token、中日韩与全角字符约 1 字符 1 token），与 1.7.3 起的实际行为一致。
+- 测试：新增包一致性测试（`cordis.patch.yml` 的 `name` 必须等于 `package.json` 的 `name`、版本号格式合法、`files` 覆盖运行时文件），防止下次改名漏改。
+
 ## 1.7.4
 
 - 修复（文案）：弹窗里 `≈N tok` 旁的估算提示（中英双语）仍写着「中文与 JSON 会明显低估」/「CJK text and JSON are notably underpriced」，与 1.7.3 的 CJK 感知估价自相矛盾。现在中英两处都改为「ASCII 按 4 字符 ≈ 1 token、中日韩与全角字符约 1 字符 1 token，密集 JSON 仍是近似值」。
