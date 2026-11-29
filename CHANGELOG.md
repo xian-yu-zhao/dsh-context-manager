@@ -4,9 +4,10 @@
 
 - 变更（发布）：包名改为作用域包 `@xian-yu-zhao/dsh-context-manager`，以 `access: public` 公开发布。无作用域的旧包 `dsh-context-manager` 在 npm 标记为 deprecated 并指向本包。安装目标随之变化：`plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.8.0`；bundle id 仍是 `include:context-manager`，会话日志格式、墓碑与排队记录完全不变，升级只需「remove 旧包 + install 新包」，不需要迁移任何数据。
 - 变更（打包）：`cordis.patch.yml` 的 `name` 跟随包名改为作用域名，避免 profile 里同名插件出现两条行。
+- 修复（打包）：`client.js` 的 `window.__ModuleLoader__.load({ id })` 改为完整作用域名 `@xian-yu-zhao/dsh-context-manager`。DSH Web 客户端按**完整包名**登记客户端半区（对照 `@linxin666/dsh-session-archive`、`@local/dsh-dashboard`），只改包名不改这里的 id 会让标题栏入口与弹窗不出现。
 - 文档：README 的 Package 行、安装来源表、迁移段落、同类边界与 Changelog 全部改为作用域口径；`CONTRIBUTING.md` 的发布、重载与市场说明同步。
 - 文档：插件详情页文案（`locale/zh.json` / `locale/en.json`）里的 token 估算说明改为 CJK 感知口径（ASCII 按 4 字符 ≈ 1 token、中日韩与全角字符约 1 字符 1 token），与 1.7.3 起的实际行为一致。
-- 测试：新增包一致性测试（`cordis.patch.yml` 的 `name` 必须等于 `package.json` 的 `name`、版本号格式合法、`files` 覆盖运行时文件），防止下次改名漏改。
+- 测试：新增包一致性测试（`test/package.test.mjs`，5 个用例：`cordis.patch.yml` 的 `name` 与 `client.js` 的模块 id 都必须等于 `package.json` 的 `name`、版本号为 semver、`files` 覆盖运行时文件），防止下次改名漏改；全量测试 74 例。
 
 ## 1.7.4
 

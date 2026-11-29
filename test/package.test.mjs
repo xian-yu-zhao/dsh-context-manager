@@ -1,7 +1,8 @@
-// Package consistency guards: the npm name, the bundle patch row and the
-// published file whitelist must agree. Renaming the package (e.g. adding an
-// npm scope) without touching cordis.patch.yml silently breaks installs, so
-// this file pins them together.
+// Package consistency guards: the npm name, the bundle patch row, the client
+// module loader id and the published file whitelist must agree. Renaming the
+// package (e.g. adding an npm scope) without touching cordis.patch.yml or the
+// `__ModuleLoader__.load({ id })` silently breaks installs or the client half,
+// so this file pins them together.
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -27,6 +28,13 @@ test('package identity stays on the scoped release line', () => {
 
 test('version is plain semver', () => {
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
+})
+
+test('client module loader id equals the full package name', () => {
+  const client = readFileSync(join(root, 'client.js'), 'utf8')
+  const load = client.match(/__ModuleLoader__\.load\(\{\s*id:\s*(['"])([^'"]+)\1/)
+  assert.ok(load, 'client.js should register through window.__ModuleLoader__.load with a string id')
+  assert.equal(load[2], pkg.name, 'loader id must be the full package name, scope included')
 })
 
 test('files whitelist covers every runtime entry and the entry exists', () => {

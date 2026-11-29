@@ -7,7 +7,7 @@
  * that owns the authoritative surface rewrite.
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-context-manager',
+  id: '@xian-yu-zhao/dsh-context-manager',
   factory(require) {
     const React = require('react')
     const h = React.createElement
