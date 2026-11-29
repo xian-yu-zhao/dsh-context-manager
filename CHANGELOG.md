@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.1
+
+- 修复：1.8.0 的发布包里 `client.js` 的 `window.__ModuleLoader__.load({ id })` 仍是旧的无作用域名 `dsh-context-manager`，没跟上改名。DSH Web 客户端按**完整包名**登记客户端半区，所以装了 1.8.0 之后标题栏入口与弹窗不会出现；1.8.1 改为 `@xian-yu-zhao/dsh-context-manager`。
+- 发布说明：npm 上的 1.8.0 不能覆盖重发，因此以补丁版本 1.8.1 修正；1.8.0 将标记 deprecated 并指向 1.8.1。
+- 测试：`test/package.test.mjs` 增至 7 例，新增两项文档漂移守卫——README 的 `Version` 行必须等于 `package.json` 版本、`CHANGELOG.md` 必须含当前版本的 `## <version>` 小节；全量 76 例。
+- 除上述修复与测试守卫外无其他变更：1.8.0 的作用域改名、bundle id 不变、会话日志兼容等保持原样。
+
 ## 1.8.0
 
 - 变更（发布）：包名改为作用域包 `@xian-yu-zhao/dsh-context-manager`，以 `access: public` 公开发布。无作用域的旧包 `dsh-context-manager` 在 npm 标记为 deprecated 并指向本包。安装目标随之变化：`plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.8.0`；bundle id 仍是 `include:context-manager`，会话日志格式、墓碑与排队记录完全不变，升级只需「remove 旧包 + install 新包」，不需要迁移任何数据。

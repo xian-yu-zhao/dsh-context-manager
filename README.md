@@ -4,7 +4,7 @@ A DSH (DeepSeek Harness) plugin that adds a **Context manager** entry to the ses
 
 *中文定位：在会话标题栏增加「上下文管理」入口，按条或按整轮移除模型上下文，之后还能恢复；原始会话日志、聊天记录与审计数据始终保留。*
 
-- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.8.0` · License: MIT
+- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.8.1` · License: MIT
 - Type: Cordis bundle (Host half + Web Client half), plain JavaScript, **no build step, no third-party dependencies**
 - Compatible with DSH `0.2.1-rc.2` and above (`0.2.2-rc.5` verified)
 
@@ -20,9 +20,9 @@ Long sessions accumulate error logs, pasted code, failed instructions, verbose t
 
 | Source | `target` value | Notes |
 |--------|----------------|-------|
-| npm (primary) | `@xian-yu-zhao/dsh-context-manager@1.8.0` | Published on [npm](https://www.npmjs.com/package/@xian-yu-zhao/dsh-context-manager) with `access: public`; omit the version to take `latest` |
+| npm (primary) | `@xian-yu-zhao/dsh-context-manager@1.8.1` | Published on [npm](https://www.npmjs.com/package/@xian-yu-zhao/dsh-context-manager) with `access: public`; omit the version to take `latest` |
 | GitHub | `github:xian-yu-zhao/dsh-context-manager` | Same code straight from the repo; use when the registry is unreachable |
-| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-1.8.0.tgz` | Release asset / `npm pack` |
+| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-1.8.1.tgz` | Release asset / `npm pack` |
 | Local dir | `link:C:\path\to\dsh-context-manager` | Dev install; reinstall to pick up Host edits |
 
 Refresh the Web page (F5) or restart after installing — a list icon appears on the right of the session title bar.
@@ -32,12 +32,12 @@ Migrating from the deprecated `dsh-message-manager` (1.5.0) or from the unscoped
 ```text
 plugin_manager remove_bundle target=dsh-message-manager
 plugin_manager remove_bundle target=dsh-context-manager
-plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.8.0
+plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.8.1
 ```
 
 The bundle id stays `include:context-manager` and the session log format is unchanged, so old tombstones (`kind: message-manager`) and queued records (`plugin:message-manager/pending` / `ack`) are read as before — no log cleanup needed. The unscoped `dsh-context-manager` is deprecated on npm in favour of the scoped package, which is the canonical release line (`latest` tracks the current version; npm forbids republishing a version, so fixes always ship under a new number). All sources install the same bundle — pick one, do not install twice.
 
-**中文说明：** 任选来源安装，**npm 作用域包是主渠道**（`@xian-yu-zhao/dsh-context-manager`，`latest` 即表格里的 `1.8.0`），GitHub / tgz / 本地目录是同一份代码的备用来源。从 `dsh-message-manager`（1.5.0）或无作用域的 `dsh-context-manager`（≤1.7.4）迁移：先 remove 旧包再 install 作用域包。bundle id 仍是 `include:context-manager`、日志格式未变，旧墓碑与排队记录照常识别，无需清理日志。无作用域包已在 npm 标记 deprecated，以作用域包为准；同一插件 id 只装一份。
+**中文说明：** 任选来源安装，**npm 作用域包是主渠道**（`@xian-yu-zhao/dsh-context-manager`，`latest` 即表格里的 `1.8.1`），GitHub / tgz / 本地目录是同一份代码的备用来源。从 `dsh-message-manager`（1.5.0）或无作用域的 `dsh-context-manager`（≤1.7.4）迁移：先 remove 旧包再 install 作用域包。bundle id 仍是 `include:context-manager`、日志格式未变，旧墓碑与排队记录照常识别，无需清理日志。无作用域包已在 npm 标记 deprecated，以作用域包为准；同一插件 id 只装一份。
 
 ## Requirements
 
@@ -116,7 +116,8 @@ Recall pointers, audit-ledger fields, the local-compaction contract, token-estim
 
 ## Changelog
 
-- `1.8.0` — Package renamed to the scoped `@xian-yu-zhao/dsh-context-manager` (published with `access: public`); the unscoped `dsh-context-manager` is deprecated in favour of it. Install target change only: bundle id `include:context-manager` and the session log format are untouched, so upgrading is remove + install, not a data migration. Docs: install targets, boundaries and maintainer notes follow the scope; the plugin-detail copy (zh/en) matches the CJK-aware estimate; a consistency test now pins the bundle patch name and the client module-loader id to the `package.json` name. No runtime change.
+- `1.8.1` — Fix: the published `1.8.0` tarball still registered the client half as `dsh-context-manager`; the DSH web client keys client bundles by the full package name, so the title-bar entry would not appear. `1.8.1` registers the scoped name. `1.8.0` stays on npm but is deprecated — install `1.8.1`. Tooling: two new guards check that the README `Version` line and a `## <version>` CHANGELOG section match `package.json` (76 tests). No other change.
+- `1.8.0` — Package renamed to the scoped `@xian-yu-zhao/dsh-context-manager` (published with `access: public`); the unscoped `dsh-context-manager` is deprecated in favour of it. Install target change only: bundle id `include:context-manager` and the session log format are untouched, so upgrading is remove + install, not a data migration. Docs: install targets, boundaries and maintainer notes follow the scope; the plugin-detail copy (zh/en) matches the CJK-aware estimate; a consistency test now pins the bundle patch name and the client module-loader id to the `package.json` name. No runtime change. *The npm tarball of 1.8.0 shipped with the unscoped client id — see 1.8.1.*
 - `1.7.4` — Patch: the dialog's estimate hints (zh + en) now describe the CJK-aware pricing instead of claiming CJK/JSON are underpriced. No functional change.
 - `1.7.3` — `clean --dry-run` preview (lists the seqs + estimated tokens a confirmed clean would remove; nothing deleted, no ledger entry); `/ctxmgr batches` now reads one row per batch (`排队中 → 成功`) and totals the batch's landed records while the log stays append-only; a queued `clean` is recorded as `clean` (not `delete`); CJK-aware token estimate (ASCII 4 chars/token, CJK / full-width ≈1 token per char). Docs: README rewritten in the English-led house style, `CONTRIBUTING.md` added, DETAIL docs expanded.
 - `1.7.2` — `compact` unbalanced errors translated into Chinese with actionable hints; ledger full-scans the session log.

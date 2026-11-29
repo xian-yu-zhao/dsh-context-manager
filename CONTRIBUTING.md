@@ -12,7 +12,7 @@ Maintainer-facing notes. Users only need the [README](README.md); deep mechanics
 | `cordis.patch.yml` | Inserts one plugin row into the profile patch |
 | `locale/*.json` | Plugin-manager / detail-page titles, descriptions, doc paths |
 | `docs/DETAIL*.md`, `docs/preview.svg` | Detail-page docs (single text-free preview) |
-| `test/*.test.mjs` | 74 zero-dependency `node:test` cases |
+| `test/*.test.mjs` | 76 zero-dependency `node:test` cases |
 
 **About `@deepseek-ai/*` imports:** the Host needs internal helpers of `@deepseek-ai/dsh-session`. With `link:` installs the real path is outside the profile, so a bare import fails with `ERR_MODULE_NOT_FOUND`; the plugin first tries a bare import, then builds an absolute asar URL from `process.argv[2]` (Host cwd) — the same URL resolves to the same module instance, which the Session private brand check requires.
 
@@ -24,7 +24,7 @@ node --check index.js
 node --check client.js
 node --check core.js
 
-# Tests: 74 zero-dependency cases, built-in modules only
+# Tests: 76 zero-dependency cases, built-in modules only
 node --test "test/*.test.mjs"
 ```
 
@@ -33,9 +33,9 @@ node --test "test/*.test.mjs"
 | `test/core.test.mjs` | 24 |
 | `test/batch.test.mjs` | 19 |
 | `test/surface.test.mjs` | 26 |
-| `test/package.test.mjs` | 5 |
+| `test/package.test.mjs` | 7 |
 
-`test/package.test.mjs` pins the release identity: the `cordis.patch.yml` `name` and the `client.js` `window.__ModuleLoader__.load({ id })` must both equal `package.json` `name` (scope included), the version is plain semver, and the `files` whitelist covers every runtime entry that actually exists — so a rename cannot ship half-done.
+`test/package.test.mjs` pins the release identity: the `cordis.patch.yml` `name` and the `client.js` `window.__ModuleLoader__.load({ id })` must both equal `package.json` `name` (scope included), the version is plain semver, the README `Version` line and a `## <version>` CHANGELOG section match it, and the `files` whitelist covers every runtime entry that actually exists — so a rename cannot ship half-done (that is exactly what happened to the 1.8.0 npm tarball: scoped package, unscoped client bundle id).
 
 Coverage: `planDeletion` tool-group linkage, `deletedFromSurface`, `foldSurface` (including malformed surfaces missing `seq`), `turnsFromSurface`, `planClean` protection/ordering, `formatCleanPlan` dry-run preview (gap and preview limits), CJK-aware token pricing (`isCjkCodePoint` / `estimateTextTokens`), `formatBatches` one-row-per-batch grouping, `undo-batch` selection (including ambiguous-prefix rejection), recall pointers and tombstone projection.
 
