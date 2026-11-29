@@ -73,6 +73,9 @@ category: session
 description:
   en: 'Manages the model context of a DSH session: removes single messages or whole conversation turns (roll back to the start of a turn) and can restore them later.'
   zh: '管理 DSH 会话的模型上下文：按条或按整轮移除消息（可回退到某一轮的开始），之后还能恢复。'
+tarball: https://github.com/xian-yu-zhao/dsh-context-manager/releases/download/v1.8.1/xian-yu-zhao-dsh-context-manager-1.8.1.tgz
 ```
+
+Entry rules that matter here (from the upstream `contributing.md`): the yml carries **no version and no npm field** — the npm package is matched automatically through the published package's `repository` field, and a hand-written `npm:` key is rejected. `tarball` must be GitHub-hosted and `.tgz`; pin it to a release tag (a versioned filename is fine there), never `latest/download/`, which resolves `latest` at request time and takes the filename literally — it rots on your next release. Update the tarball line with every release.
 
 Gates already met: `dsh.bundle` declared ✅, real working code ✅, repo older than one day ✅, `dsh-plugin` topic added ✅. Any static https URL can host a format-1 index (**no redirects**); `versions[].source` is either `{"type":"npm"}` (optional `registry`) or `{"type":"git","url":"...","commit":"<40 lowercase hex>","path?":"subdir"}`. Field details, icon limits (`data:` ≤ 32 KiB) and validation live in `@deepseek-ai/dsh-plugin-market-index`.
