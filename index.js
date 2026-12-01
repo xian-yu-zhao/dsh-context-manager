@@ -575,7 +575,10 @@ async function undoBatch(ctx, agent, batchId) {
     tombstoneSeqs: [],
     count: restoreSeqs.length,
     estimatedFreedTokens: 0,
-    result: 'queued',
+    // Reflect the real outcome: a pure user-message batch restores in place
+    // immediately (applied); only batches that still queue developer/assistant/
+    // tool restores are queued. The reason field keeps marking the batch undone.
+    result: result.queued ? 'queued' : 'applied',
     reason: target.batchId,
   })
   const short = target.batchId.slice(0, 8)
@@ -904,11 +907,56 @@ async function restoreMessages(ctx, agent, tombstoneSeqs, options = {}) {
     accepted.push(seq)
   }
   if (accepted.length === 0) throw new Error('没有可恢复的删除记录（可能已经恢复）。')
+  // Split the batch by what the log format allows right now. `user/message` is
+  // the ONLY surface type that needs no open turn/step: the format's step event
+  // types do not include `user` (H @deepseek-ai/dsh-session-format-v3-to-v4
+  // src/relationships.ts:8) and its user branch (:322-326) accepts a message
+  // without turn/step coordinates. So a user tombstone can be replaced in place
+  // even while the Session is idle, and no step coordinates are written at all.
+  // Developer tombstones, assistant copies and tool groups are validated against
+  // an open turn/step when the log is loaded, so they MUST stay queued and be
+  // replayed inside the next request's step. Never move developer/assistant
+  // restores onto this instant path: writing them without turn/step breaks log
+  // loading.
+  const open = openStepOf(session)
+  const instant = []
+  const queued = []
+  for (const seq of accepted) {
+    const plan = planRestore(session, seq)
+    // A compaction checkpoint is a synthetic user message owned by the official
+    // compaction engine: it must be re-created together with its open
+    // compaction span, so it keeps the queued path.
+    const checkpoint = plan.kind === 'user' && plan.original?.data?.source?.kind === 'compact-checkpoint'
+    if (plan.kind === 'user' && !checkpoint) instant.push(seq)
+    else queued.push(seq)
+  }
+  for (const seq of instant) {
+    // The user branch of restoreOne appends `user/message` with a surface
+    // replacement and reads no turn/step, so undefined coordinates are safe.
+    restoreOne(session, seq, open?.turn, open?.step)
+    appendBatchLedger(session, {
+      batchId: batchId ?? randomUUID(),
+      op: 'undo',
+      seqs: [seq],
+      tombstoneSeqs: [],
+      count: 1,
+      estimatedFreedTokens: 0,
+      result: 'applied',
+    })
+  }
+  if (queued.length === 0) {
+    return {
+      text: `已即时恢复 ${instant.length} 条用户消息（原位替换）：用户消息是唯一不受「回合步骤」约束的类型，所以它们已经直接回到模型上下文，无需等到下一回合。`,
+      count: instant.length,
+      instant: instant.length,
+      queued: false,
+    }
+  }
   const queuedTargets = new Set(durableQueue(ctx, session)
     .filter((entry) => entry.op === 'restore')
     .map((entry) => entry.targetSeq))
   let added = 0
-  for (const seq of accepted) {
+  for (const seq of queued) {
     if (queuedTargets.has(seq)) continue
     appendPending(session, 'restore', seq, batchId)
     queuedTargets.add(seq)
@@ -917,11 +965,26 @@ async function restoreMessages(ctx, agent, tombstoneSeqs, options = {}) {
   if (!ensureAgentListener(ctx, agent)) {
     throw new Error('当前会话没有可用的 Agent 请求作用域，无法排队恢复；请重试。')
   }
+  if (instant.length > 0) {
+    // Mixed batch: report the two halves separately. The instant half already
+    // landed above, so it must never be described as "已在队列中".
+    const instantNote = `已即时恢复 ${instant.length} 条用户消息（原位替换）；`
+    const queueNote = added > 0
+      ? `其余 ${queued.length} 条已加入恢复队列，下一回合生效（助手/工具/开发者消息须写在回合步骤内）。${added < queued.length ? `其中 ${queued.length - added} 条此前已排队，不重复入队。` : ''}`
+      : `其余 ${queued.length} 条此前已排队（未重复入队），下一回合生效（助手/工具/开发者消息须写在回合步骤内）。`
+    return {
+      text: `${instantNote}${queueNote}`,
+      count: instant.length + added,
+      instant: instant.length,
+      queued: true,
+    }
+  }
   return {
     text: added === 0
       ? '选中的删除记录已在恢复队列中，将在下一次请求开始时恢复。说明：DSH 要求恢复记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以恢复在下一回合开始时生效；弹窗「已删除」行与转录「已移出」卡的恢复按钮现在就会显示「已排队」，生效后原文回到模型上下文（助手消息追加为末尾副本）。'
       : `已加入恢复队列：${added} 条删除记录将在下一次请求开始时恢复到模型上下文。说明：DSH 要求恢复记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以恢复在下一回合开始时生效；弹窗「已删除」行与转录「已移出」卡的恢复按钮现在就会显示「已排队」，生效后原文回到模型上下文（助手消息追加为末尾副本）。`,
     count: added,
+    instant: 0,
     queued: true,
   }
 }

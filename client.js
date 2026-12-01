@@ -596,13 +596,17 @@ function tombstoneRestorableOf(targets, bySeq) {
  * restore, a compaction swallow or a chained replacement all move it off the
  * surface, and the deletion is then no longer addressable from the transcript.
  * A tombstone already released by an assistant restore copy renders no card
- * either — the copy re-materialised the content. A queued (unacknowledged)
- * restore for that tombstone is folded in as `pendingRestore`, so the card can
- * show its queued badge without a second data source.
+ * either — the copy re-materialised the content. Tombstones sharing a batchId
+ * are one user action, so they fold into ONE card anchored at the group head
+ * (the smallest tombstone seq, the only key in `cards`); a legacy tombstone
+ * without a batchId is its own one-member group. A queued (unacknowledged)
+ * restore for any tombstone of the group is folded in as `pendingRestore`, so
+ * the card can show its queued badge without a second data source.
  * @param input - session window: bare events or {type:'event'|'transient',event}.
- * @returns { bySeq, cards } — bySeq is the fold's seq index; cards maps
- *   tombstone seq to { phase:'deleted', tombstoneSeq, count, restorable,
- *   pendingRestore, reason?, batchId? } in surface order.
+ * @returns { bySeq, cards } — bySeq is the fold's seq index; cards maps each
+ *   group head seq to { phase:'deleted', batchId?, headSeq, tombstoneSeqs,
+ *   groupCount, totalCount, restorable, restorableSeqs, partial, pendingRestore,
+ *   reason? } in ascending head order.
  */
 function surfacedRecallCards(input) {
   const events = recallCardEvents(input)
@@ -622,24 +626,69 @@ function surfacedRecallCards(input) {
     if (entry.op === 'restore') queuedRestores.add(entry.targetSeq)
   }
 
-  const cards = new Map()
+  // Collect the cardable tombstones in surface order, folding the ones that
+  // share a batchId. The batch is keyed globally (not run-wise): one delete or
+  // clean pass writes the same batchId on every tombstone it lands.
+  const collected = []
+  const batches = new Map()
   for (const seq of folded.nodes) {
     const event = bySeq.get(seq)
     if (event === undefined || !isTombstone(event)) continue
     if (restoredByCopy.has(seq)) continue
     const targets = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
     const verdict = tombstoneRestorableOf(targets, bySeq)
+    const member = {
+      seq,
+      count: targets.length,
+      restorable: verdict.restorable === true,
+      reason: verdict.reason,
+    }
+    const batchId = event.data?.message?.source?.batchId
+    if (typeof batchId !== 'string' || batchId.length === 0) {
+      // A legacy tombstone carries no batch id: on its own it is a whole group.
+      collected.push({ batchId: undefined, members: [member] })
+      continue
+    }
+    const open = batches.get(batchId)
+    if (open === undefined) batches.set(batchId, { batchId, members: [member] })
+    else open.members.push(member)
+  }
+  for (const group of batches.values()) collected.push(group)
+
+  const ordered = []
+  for (const group of collected) {
+    // The head is the smallest tombstone seq, not the first seen: a batch may
+    // straddle other events. Member lists stay ascending for a stable contract.
+    const members = group.members.slice().sort((a, b) => a.seq - b.seq)
+    ordered.push({ batchId: group.batchId, members, headSeq: members[0].seq })
+  }
+  ordered.sort((a, b) => a.headSeq - b.headSeq)
+
+  const cards = new Map()
+  for (const group of ordered) {
+    const members = group.members
+    const tombstoneSeqs = members.map((member) => member.seq)
+    const restorableSeqs = []
+    let totalCount = 0
+    for (const member of members) {
+      totalCount += member.count
+      if (member.restorable) restorableSeqs.push(member.seq)
+    }
     const card = {
       phase: 'deleted',
-      tombstoneSeq: seq,
-      count: targets.length,
-      restorable: verdict.restorable,
-      pendingRestore: queuedRestores.has(seq),
+      headSeq: group.headSeq,
+      tombstoneSeqs,
+      groupCount: tombstoneSeqs.length,
+      totalCount,
+      restorable: restorableSeqs.length > 0,
+      restorableSeqs,
+      partial: restorableSeqs.length < tombstoneSeqs.length,
+      pendingRestore: members.some((member) => queuedRestores.has(member.seq)),
     }
-    if (verdict.reason !== undefined) card.reason = verdict.reason
-    const batchId = event.data?.message?.source?.batchId
-    if (typeof batchId === 'string' && batchId.length > 0) card.batchId = batchId
-    cards.set(seq, card)
+    if (group.batchId !== undefined) card.batchId = group.batchId
+    const refused = members.find((member) => member.reason !== undefined)
+    if (refused !== undefined) card.reason = refused.reason
+    cards.set(group.headSeq, card)
   }
   return { bySeq, cards }
 }
@@ -786,9 +835,13 @@ function pendingRecallCards(input) {
       cleanInvalid: '请输入正整数 token 预算。',
       cleanPreview: '预览',
       cleanPreviewDone: '按预算清理预览完成，未删除任何消息（目标 ≈{tokens} tokens）。',
-      recallTitle: '已移出上下文 · {count} 条',
-      recallPending: '已排队 · {count} 条 · 下一次请求生效',
-      recallQueued: '已排队 · 下一次请求生效',
+      recallTitle: '已移出 {count} 条',
+      recallGroups: '· {count} 处',
+      recallPartial: '{done}/{total} 可恢复',
+      recallExpand: '展开明细',
+      recallCollapse: '收起明细',
+      recallPending: '已排队 · {count} 条 · 下一回合生效',
+      recallQueued: '已排队 · 下一回合生效',
       recallRestore: '↩ 恢复',
       recallUnrestorable: '不可恢复',
       pendingSection: '待生效（下一回合）',
@@ -877,7 +930,11 @@ function pendingRecallCards(input) {
       cleanInvalid: 'Enter a positive integer token budget.',
       cleanPreview: 'Preview',
       cleanPreviewDone: 'Budget clean preview finished; nothing was deleted (target ≈{tokens} tokens).',
-      recallTitle: 'Removed from context · {count}',
+      recallTitle: 'Removed {count} message(s)',
+      recallGroups: '· {count} spots',
+      recallPartial: '{done}/{total} restorable',
+      recallExpand: 'Show details',
+      recallCollapse: 'Hide details',
       recallPending: 'Queued · {count} · applies on the next turn',
       recallQueued: 'Queued · applies on the next turn',
       recallRestore: '↩ Restore',
@@ -1386,17 +1443,25 @@ function pendingRecallCards(input) {
      * `--dsw-alias-*` theme tokens are used, like the rest of the plugin.
      */
     const RECALL_CSS = `
-.dshmm-recall{display:flex;align-items:center;gap:12px;margin:4px 0;padding:8px 12px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);font-family:inherit;min-width:0}
+.dshmm-recall{display:flex;flex-direction:column;gap:6px;margin:4px 0;padding:8px 12px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);font-family:inherit;min-width:0}
+.dshmm-recallRow{display:flex;align-items:center;gap:12px;min-width:0}
 .dshmm-recallMain{flex:auto;min-width:0}
 .dshmm-recallTitle{font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+.dshmm-recallIcon{margin-right:4px;color:var(--dsw-alias-label-secondary)}
 .dshmm-recall[data-phase="pending"] .dshmm-recallTitle{color:var(--dsw-alias-state-warn-primary)}
 .dshmm-recallMeta{margin-top:2px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}
 .dshmm-recallError{margin-top:2px;font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}
+.dshmm-recallDetail{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border-radius:8px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 4%, transparent);font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.dshmm-recallDetailHead{color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.dshmm-recallDetailRow{font-variant-numeric:tabular-nums}
 .dshmm-recall .dshmm-restore{appearance:none;border:0;border-radius:6px;padding:4px 10px;font:inherit;font-size:11px;line-height:16px;cursor:pointer;background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent);color:var(--dsw-alias-state-success-primary);white-space:nowrap;flex:none}
 .dshmm-recall .dshmm-restore:hover{background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 22%, transparent)}
 .dshmm-recall .dshmm-restore:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
 .dshmm-recall .dshmm-restore:disabled{opacity:.55;cursor:default}
-@media (max-width:520px){.dshmm-recall{gap:8px;padding:6px 10px}}
+.dshmm-recall .dshmm-recallToggle{appearance:none;border:0;border-radius:6px;padding:4px 6px;font:inherit;font-size:11px;line-height:16px;cursor:pointer;background:transparent;color:var(--dsw-alias-label-secondary);white-space:nowrap;flex:none}
+.dshmm-recall .dshmm-recallToggle:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);color:var(--dsw-alias-label-primary)}
+.dshmm-recall .dshmm-recallToggle:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+@media (max-width:520px){.dshmm-recallRow{gap:8px}.dshmm-recall{padding:6px 10px}}
 `
 
     /**
@@ -1404,20 +1469,45 @@ function pendingRecallCards(input) {
      *
      * Two phases share one component: `pending` mirrors a queued durable record
      * (visible the moment the command returns, even while the session is idle),
-     * `deleted` mirrors a tombstone that still owns a surface slot. The restore
-     * button stays honest about the queue: a successful command disables the
-     * button instead of hiding the card, because the actual restore only lands
-     * on the next turn. A failed command shows the Host result text in place.
+     * `deleted` mirrors one folded deletion batch whose tombstones still own a
+     * surface slot. A deleted batch renders as ONE collapsed row no matter how
+     * many tombstones it carries — a clean pass over a long turn used to stack a
+     * card per tombstone and flood the transcript — and expands on demand into
+     * its per-tombstone detail. The restore button queues the whole restorable
+     * part of the batch at once and stays honest about the queue: a successful
+     * command disables the button instead of hiding the card, because the actual
+     * restore only lands on the next turn. A failed command shows the Host
+     * result text in place.
      */
     function RecallCardNodeView({ node, t, recall }) {
       const card = node?.data
       const [status, setStatus] = useState('idle') // idle | busy | queued | error
       const [failure, setFailure] = useState(undefined)
+      // Collapsed by default: the batch detail is one click away, the row is not.
+      const [expanded, setExpanded] = useState(false)
       const translate = typeof t === 'function' ? t : (key) => key
       if (card === undefined || card === null) return null
       const phase = card.phase === 'pending' ? 'pending' : 'deleted'
+      // The group contract is read defensively: a card folded by an older window
+      // shape (single tombstone) must still render instead of throwing inside the
+      // transcript renderer.
+      const groupCount = Number.isSafeInteger(card.groupCount) && card.groupCount > 0 ? card.groupCount : 1
+      const totalCount = Number.isSafeInteger(card.totalCount)
+        ? card.totalCount
+        : (Number.isSafeInteger(card.count) ? card.count : 0)
+      const tombstoneSeqs = (Array.isArray(card.tombstoneSeqs) ? card.tombstoneSeqs : [card.headSeq])
+        .filter((seq) => Number.isSafeInteger(seq))
+      const restorableSeqs = (Array.isArray(card.restorableSeqs) ? card.restorableSeqs : [])
+        .filter((seq) => Number.isSafeInteger(seq))
+      // Only the restorable part is queued: a tombstone the fold refused would
+      // make the batch fail as a whole, so a partial batch restores what it can.
+      const restoreSeqs = restorableSeqs.length > 0
+        ? restorableSeqs
+        : (tombstoneSeqs.length > 0 ? tombstoneSeqs : [card.headSeq])
+      const partial = card.partial === true || (groupCount > 1 && restorableSeqs.length < groupCount)
       const queued = status === 'queued' || card.pendingRestore === true
-      const disabled = phase === 'pending' || card.restorable !== true || queued || status === 'busy'
+      const busy = status === 'busy'
+      const disabled = phase === 'pending' || card.restorable !== true || queued || busy
       const reasonKey = card.reason === 'appended'
         ? 'restoreAppended'
         : card.reason === 'tool'
@@ -1429,18 +1519,24 @@ function pendingRecallCards(input) {
               : undefined
       const title = phase === 'pending'
         ? translate('recallPending', { count: card.count })
-        : translate('recallTitle', { count: card.count })
+        : translate('recallTitle', { count: totalCount })
+      const groups = phase === 'deleted' && groupCount > 1
+        ? translate('recallGroups', { count: groupCount })
+        : undefined
       const buttonLabel = queued
         ? translate('recallQueued')
         : card.restorable !== true
           ? translate('recallUnrestorable')
           : translate('recallRestore')
+      const restoreLabelOf = (seq) => (restorableSeqs.includes(seq)
+        ? translate('recallRestore')
+        : (reasonKey !== undefined ? translate(reasonKey) : translate('recallUnrestorable')))
       const onRestore = async () => {
         if (disabled) return
         setStatus('busy')
         setFailure(undefined)
         try {
-          const execution = await recall.restore(card.tombstoneSeq)
+          const execution = await recall.restore(restoreSeqs)
           const result = execution?.result !== undefined ? execution.result : execution
           if (result !== undefined && result !== null && result.kind === 'error') {
             setStatus('error')
@@ -1460,30 +1556,74 @@ function pendingRecallCards(input) {
         {
           className: 'dshmm-recall',
           'data-phase': phase,
-          'data-recall-seq': card.tombstoneSeq ?? card.recordSeq,
+          'data-recall-seq': card.headSeq ?? card.recordSeq,
+          'data-expanded': expanded ? 'true' : 'false',
         },
         h('style', null, RECALL_CSS),
         h(
           'div',
-          { className: 'dshmm-recallMain' },
-          h('div', { className: 'dshmm-recallTitle' }, title),
-          phase === 'deleted' && card.restorable !== true && reasonKey !== undefined
-            ? h('div', { className: 'dshmm-recallMeta' }, translate(reasonKey))
-            : null,
-          failure === undefined ? null : h('div', { className: 'dshmm-recallError', role: 'status' }, failure),
-        ),
-        phase === 'pending'
-          ? null
-          : h(
-            'button',
-            {
-              type: 'button',
-              className: 'dshmm-restore',
-              disabled,
-              onClick: onRestore,
-            },
-            buttonLabel,
+          { className: 'dshmm-recallRow' },
+          h(
+            'div',
+            { className: 'dshmm-recallMain' },
+            h(
+              'div',
+              { className: 'dshmm-recallTitle' },
+              phase === 'deleted' ? h('span', { className: 'dshmm-recallIcon', 'aria-hidden': 'true' }, '↩') : null,
+              title,
+              groups === undefined ? null : ` ${groups}`,
+            ),
+            phase === 'deleted' && partial
+              ? h('div', { className: 'dshmm-recallMeta' }, translate('recallPartial', { done: restorableSeqs.length, total: groupCount }))
+              : null,
+            phase === 'deleted' && card.restorable !== true && reasonKey !== undefined
+              ? h('div', { className: 'dshmm-recallMeta' }, translate(reasonKey))
+              : null,
+            failure === undefined ? null : h('div', { className: 'dshmm-recallError', role: 'status' }, failure),
           ),
+          phase === 'pending'
+            ? null
+            : h(
+              'button',
+              {
+                type: 'button',
+                className: 'dshmm-restore',
+                disabled,
+                onClick: onRestore,
+              },
+              buttonLabel,
+            ),
+          phase === 'pending'
+            ? null
+            : h(
+              'button',
+              {
+                type: 'button',
+                className: 'dshmm-recallToggle',
+                'aria-expanded': expanded ? 'true' : 'false',
+                'aria-label': expanded ? translate('recallCollapse') : translate('recallExpand'),
+                title: expanded ? translate('recallCollapse') : translate('recallExpand'),
+                onClick: () => setExpanded((value) => !value),
+              },
+              expanded ? '▾' : '▸',
+            ),
+        ),
+        phase === 'deleted' && expanded
+          ? h(
+            'div',
+            { className: 'dshmm-recallDetail' },
+            typeof card.batchId === 'string' && card.batchId.length > 0
+              ? h('div', { className: 'dshmm-recallDetailHead' }, translate('batchLabel', { id: card.batchId.slice(0, 8) }))
+              : null,
+            tombstoneSeqs.map((seq) => h(
+              'div',
+              { className: 'dshmm-recallDetailRow', key: `tomb:${seq}` },
+              `#${seq}`,
+              ' · ',
+              restoreLabelOf(seq),
+            )),
+          )
+          : null,
       )
     }
 
@@ -1508,10 +1648,23 @@ function pendingRecallCards(input) {
         }
         return ids
       }, [pendingGroups])
+      // Every tombstone of a folded batch resolves to the same card: the modal
+      // lists one deleted row per tombstone, the transcript one card per batch.
+      const cardOfTombstone = useMemo(() => {
+        const bySeq = new Map()
+        for (const card of recallFold.surfaced.cards.values()) {
+          if (Number.isSafeInteger(card.headSeq)) bySeq.set(card.headSeq, card)
+          for (const seq of Array.isArray(card.tombstoneSeqs) ? card.tombstoneSeqs : []) bySeq.set(seq, card)
+        }
+        return bySeq
+      }, [recallFold])
       const deleted = pendingBatchIds.size === 0
         ? folded.deleted
         : folded.deleted.filter((group) => {
-          const card = recallFold.surfaced.cards.get(group.tombstoneSeq)
+          // The transcript card is folded per batch and keyed by the head
+          // tombstone, while the dialog keeps one deleted row per tombstone, so
+          // resolve a member seq back to its batch card before comparing.
+          const card = cardOfTombstone.get(group.tombstoneSeq)
           return !(card !== undefined && typeof card.batchId === 'string' && pendingBatchIds.has(card.batchId))
         })
       const [selectedItems, setSelectedItems] = useState(() => new Set())
@@ -2487,10 +2640,12 @@ function pendingRecallCards(input) {
             /**
              * Merge both card phases into one seq-keyed map.
              *
-             * A batch caught mid-replay has its queued record and the tombstone
-             * it just produced in the same window. The queued card wins by
-             * batchId so the transcript shows the pending phase once instead of
-             * both phases for one action.
+             * A deletion batch is one folded card anchored at its head tombstone
+             * (`cards` is keyed by headSeq), a queued action one card at its head
+             * record seq (`cards` keyed by recordSeq). A batch caught mid-replay
+             * has its queued record and the tombstones it just produced in the
+             * same window: the queued card wins by batchId so the transcript shows
+             * the pending phase once instead of both phases for one action.
              */
             const foldRecallCards = (events) => {
               const surfaced = surfacedRecallCards(events)
@@ -2513,14 +2668,20 @@ function pendingRecallCards(input) {
              *
              * Cards replace rows, so a card that changes without a signature
              * change would stay stale: a copy restore only appends an
-             * assistant record, yet it must drop the `restorable` card. Only the
-             * decision fields are listed — never previews.
+             * assistant record, yet it must drop the `restorable` card. The folded
+             * batch fields decide the row text (`totalCount`, `groupCount`) and the
+             * button state (`restorable`, `pendingRestore`), so all of them are
+             * part of the signature; only the decision fields are listed — never
+             * previews, and never the tombstone member list beyond its size.
              */
             const cardSignatureOf = (cardMap) => {
               const parts = []
               for (const seq of [...cardMap.keys()].sort((a, b) => a - b)) {
                 const card = cardMap.get(seq)
-                parts.push(`${card.phase}:${seq}:${card.count}:${card.restorable === true ? 1 : 0}:${card.pendingRestore === true ? 1 : 0}`)
+                const anchor = card.headSeq ?? card.recordSeq
+                const groups = card.groupCount ?? card.count
+                const total = card.totalCount ?? card.count
+                parts.push(`${card.phase}:${anchor}:${groups}:${total}:${card.restorable === true ? 1 : 0}:${card.pendingRestore === true ? 1 : 0}`)
               }
               return parts.join('|')
             }
@@ -2720,8 +2881,10 @@ function pendingRecallCards(input) {
         ))
 
         // Recall cards are their own chat node kind: the queued record and the
-        // tombstone both render where the deletion happened, without opening
-        // the dialog. The only official restore path is the Host command.
+        // folded deletion batch both render where the deletion happened, without
+        // opening the dialog. The only official restore path is the Host command;
+        // it takes a comma-separated seq list, so one click can queue a whole
+        // batch — the Host applies the list as one action.
         ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
           {
             name: 'conversation.chat.node',
@@ -2729,7 +2892,12 @@ function pendingRecallCards(input) {
             locale: NS,
             inject: (sessionId) => ({
               recall: {
-                restore: (tombstoneSeq) => manager.executeCommand(sessionId, `/ctxmgr restore ${tombstoneSeq}`),
+                restore: (seqs) => {
+                  const list = (Array.isArray(seqs) ? seqs : [seqs])
+                    .filter((seq) => seq !== undefined && seq !== null && String(seq).length > 0)
+                    .join(',')
+                  return manager.executeCommand(sessionId, `/ctxmgr restore ${list}`)
+                },
               },
             }),
           },

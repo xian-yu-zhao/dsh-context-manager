@@ -588,13 +588,17 @@ function tombstoneRestorableOf(targets, bySeq) {
  * restore, a compaction swallow or a chained replacement all move it off the
  * surface, and the deletion is then no longer addressable from the transcript.
  * A tombstone already released by an assistant restore copy renders no card
- * either — the copy re-materialised the content. A queued (unacknowledged)
- * restore for that tombstone is folded in as `pendingRestore`, so the card can
- * show its queued badge without a second data source.
+ * either — the copy re-materialised the content. Tombstones sharing a batchId
+ * are one user action, so they fold into ONE card anchored at the group head
+ * (the smallest tombstone seq, the only key in `cards`); a legacy tombstone
+ * without a batchId is its own one-member group. A queued (unacknowledged)
+ * restore for any tombstone of the group is folded in as `pendingRestore`, so
+ * the card can show its queued badge without a second data source.
  * @param input - session window: bare events or {type:'event'|'transient',event}.
- * @returns { bySeq, cards } — bySeq is the fold's seq index; cards maps
- *   tombstone seq to { phase:'deleted', tombstoneSeq, count, restorable,
- *   pendingRestore, reason?, batchId? } in surface order.
+ * @returns { bySeq, cards } — bySeq is the fold's seq index; cards maps each
+ *   group head seq to { phase:'deleted', batchId?, headSeq, tombstoneSeqs,
+ *   groupCount, totalCount, restorable, restorableSeqs, partial, pendingRestore,
+ *   reason? } in ascending head order.
  */
 function surfacedRecallCards(input) {
   const events = recallCardEvents(input)
@@ -614,24 +618,69 @@ function surfacedRecallCards(input) {
     if (entry.op === 'restore') queuedRestores.add(entry.targetSeq)
   }
 
-  const cards = new Map()
+  // Collect the cardable tombstones in surface order, folding the ones that
+  // share a batchId. The batch is keyed globally (not run-wise): one delete or
+  // clean pass writes the same batchId on every tombstone it lands.
+  const collected = []
+  const batches = new Map()
   for (const seq of folded.nodes) {
     const event = bySeq.get(seq)
     if (event === undefined || !isTombstone(event)) continue
     if (restoredByCopy.has(seq)) continue
     const targets = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
     const verdict = tombstoneRestorableOf(targets, bySeq)
+    const member = {
+      seq,
+      count: targets.length,
+      restorable: verdict.restorable === true,
+      reason: verdict.reason,
+    }
+    const batchId = event.data?.message?.source?.batchId
+    if (typeof batchId !== 'string' || batchId.length === 0) {
+      // A legacy tombstone carries no batch id: on its own it is a whole group.
+      collected.push({ batchId: undefined, members: [member] })
+      continue
+    }
+    const open = batches.get(batchId)
+    if (open === undefined) batches.set(batchId, { batchId, members: [member] })
+    else open.members.push(member)
+  }
+  for (const group of batches.values()) collected.push(group)
+
+  const ordered = []
+  for (const group of collected) {
+    // The head is the smallest tombstone seq, not the first seen: a batch may
+    // straddle other events. Member lists stay ascending for a stable contract.
+    const members = group.members.slice().sort((a, b) => a.seq - b.seq)
+    ordered.push({ batchId: group.batchId, members, headSeq: members[0].seq })
+  }
+  ordered.sort((a, b) => a.headSeq - b.headSeq)
+
+  const cards = new Map()
+  for (const group of ordered) {
+    const members = group.members
+    const tombstoneSeqs = members.map((member) => member.seq)
+    const restorableSeqs = []
+    let totalCount = 0
+    for (const member of members) {
+      totalCount += member.count
+      if (member.restorable) restorableSeqs.push(member.seq)
+    }
     const card = {
       phase: 'deleted',
-      tombstoneSeq: seq,
-      count: targets.length,
-      restorable: verdict.restorable,
-      pendingRestore: queuedRestores.has(seq),
+      headSeq: group.headSeq,
+      tombstoneSeqs,
+      groupCount: tombstoneSeqs.length,
+      totalCount,
+      restorable: restorableSeqs.length > 0,
+      restorableSeqs,
+      partial: restorableSeqs.length < tombstoneSeqs.length,
+      pendingRestore: members.some((member) => queuedRestores.has(member.seq)),
     }
-    if (verdict.reason !== undefined) card.reason = verdict.reason
-    const batchId = event.data?.message?.source?.batchId
-    if (typeof batchId === 'string' && batchId.length > 0) card.batchId = batchId
-    cards.set(seq, card)
+    if (group.batchId !== undefined) card.batchId = group.batchId
+    const refused = members.find((member) => member.reason !== undefined)
+    if (refused !== undefined) card.reason = refused.reason
+    cards.set(group.headSeq, card)
   }
   return { bySeq, cards }
 }

@@ -59,6 +59,11 @@ function createReactStub() {
 
 const findAll = (node, predicate, found = []) => {
   if (node === null || typeof node !== 'object') return found
+  // React flattens child arrays; the stub keeps them nested, so walk them too.
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, predicate, found)
+    return found
+  }
   if (predicate(node)) found.push(node)
   if (Array.isArray(node.children)) {
     for (const child of node.children) findAll(child, predicate, found)
@@ -233,7 +238,17 @@ test('client: a surfaced tombstone renders one recall card node', async () => {
     location: where,
     visibility: 'visible',
     groupTree: 'turn',
-    data: { phase: 'deleted', tombstoneSeq: 2, count: 1, restorable: true, pendingRestore: false },
+    data: {
+      phase: 'deleted',
+      headSeq: 2,
+      tombstoneSeqs: [2],
+      groupCount: 1,
+      totalCount: 1,
+      restorable: true,
+      restorableSeqs: [2],
+      partial: false,
+      pendingRestore: false,
+    },
   })
 
   // The tombstone is claimed exactly once, under its own id prefix.
@@ -244,6 +259,58 @@ test('client: a surfaced tombstone renders one recall card node', async () => {
   assert.equal(definition.buildViewNode({
     key: 'chat-node-1', id: 'u1', start: { event: user, location: where }, matches: [],
   }), null)
+})
+
+/** A tombstone carrying the batch id its delete/clean command wrote. */
+const batchedTombstone = (seq, targets, batchId) => tombstoneEvent(
+  seq,
+  targets,
+  { kind: 'context-manager', batchId },
+)
+
+test('client: one batch folds into one recall card anchored at its head', async () => {
+  const first = userEvent(1)
+  const second = userEvent(2)
+  const head = batchedTombstone(4, [1], 'batch-a')
+  const tail = batchedTombstone(6, [2], 'batch-a')
+  const loaded = await loadClient([first, second, head, tail])
+  const definition = loaded.definition
+  assert.ok(definition !== undefined, 'a folded batch must register one Definition')
+
+  // Every tombstone of the batch is claimed (a claimed event renders no stray
+  // developer row), but only the group head carries a card.
+  assert.deepEqual(plain(definition.match(head)), { id: 'tomb:4', role: 'start', exclusive: true })
+  assert.deepEqual(plain(definition.match(tail)), { id: 'tomb:6', role: 'start', exclusive: true })
+  assert.equal(definition.buildViewNode({
+    key: 'chat-node-6', id: 'tomb:6', start: { event: tail, location: location() }, matches: [],
+  }), null)
+
+  const where = location()
+  const node = definition.buildViewNode({
+    key: 'chat-node-4', id: 'tomb:4', start: { event: head, location: where }, matches: [],
+  })
+  assert.deepEqual(plain(node), {
+    key: 'chat-node-4',
+    kind: RECALL_NODE_KIND,
+    id: 'tomb:4',
+    target: 'chat',
+    anchorSeq: 4,
+    location: where,
+    visibility: 'visible',
+    groupTree: 'turn',
+    data: {
+      phase: 'deleted',
+      headSeq: 4,
+      tombstoneSeqs: [4, 6],
+      groupCount: 2,
+      totalCount: 2,
+      restorable: true,
+      restorableSeqs: [4, 6],
+      partial: false,
+      pendingRestore: false,
+      batchId: 'batch-a',
+    },
+  })
 })
 
 test('client: an assistant restore copy releases the card', async () => {
@@ -352,12 +419,21 @@ test('client: the chat node slot registers the recall renderer', async () => {
 
   const injected = registration.spec.inject('session-42')
   assert.equal(typeof injected.recall.restore, 'function')
-  const execution = await injected.recall.restore(42)
+
+  // One click restores a whole folded batch: the injected restore takes the
+  // seqs as an array and hands the Host the comma list its command accepts.
+  const execution = await injected.recall.restore([42, 43])
   assert.equal(execution.result.kind, 'success')
-  assert.equal(loaded.commandCalls.length, 1)
-  const [sessionId, line, args, signal] = loaded.commandCalls[0]
+  // A single seq and an already joined string keep working.
+  await injected.recall.restore(44)
+  await injected.recall.restore('45,46')
+  assert.equal(loaded.commandCalls.length, 3)
+  assert.deepEqual(
+    loaded.commandCalls.map((call) => call[1]),
+    ['/ctxmgr restore 42,43', '/ctxmgr restore 44', '/ctxmgr restore 45,46'],
+  )
+  const [sessionId, , args, signal] = loaded.commandCalls[0]
   assert.equal(sessionId, 'session-42')
-  assert.equal(line, '/ctxmgr restore 42')
   assert.deepEqual(plain(args), [])
   assert.equal(typeof signal, 'object')
 })
@@ -365,45 +441,124 @@ test('client: the chat node slot registers the recall renderer', async () => {
 // ---------------------------------------------------------------- component
 
 const deletedCard = (overrides = {}) => ({
-  node: {
-    data: {
-      phase: 'deleted', tombstoneSeq: 42, count: 1, restorable: true, pendingRestore: false, ...overrides,
-    },
-  },
-  t: (key) => key,
-  recall: { restore: async () => ({ result: { kind: 'success', text: 'queued' } }) },
+  phase: 'deleted',
+  headSeq: 42,
+  tombstoneSeqs: [42],
+  groupCount: 1,
+  totalCount: 1,
+  restorable: true,
+  restorableSeqs: [42],
+  partial: false,
+  pendingRestore: false,
+  ...overrides,
 })
 
-test('client: the deleted card restores on click and then stays queued', async () => {
+const successRecall = () => ({ result: { kind: 'success', text: 'queued' } })
+
+/** Card props: the translate stub renders its params so the copy is observable. */
+const cardProps = (data, recall = { restore: async () => successRecall() }) => ({
+  node: { data },
+  t: (key, params) => (params === undefined ? key : `${key}${JSON.stringify(params)}`),
+  recall,
+})
+
+const byClass = (tree, className) => findAll(tree, (node) => node.props?.className === className)
+const buttonsByClass = (tree, className) => findAll(
+  tree,
+  (node) => node.type === 'button' && node.props?.className === className,
+)
+
+test('client: the batch card collapses to one row and expands on demand', async () => {
+  const loaded = await loadClient([userEvent(1), tombstoneEvent(2, [1])])
+  const { component } = loaded.chatNode()
+  const data = deletedCard({
+    tombstoneSeqs: [42, 43],
+    groupCount: 2,
+    totalCount: 5,
+    restorableSeqs: [42, 43],
+    batchId: 'batch-abcdef12',
+  })
+  const view = loaded.react.render(component, cardProps(data))
+  const tree = view.get()
+
+  // Collapsed by default: one row for the whole batch, no detail block.
+  assert.equal(byClass(tree, 'dshmm-recall').length, 1, 'one card for the whole batch')
+  assert.equal(byClass(tree, 'dshmm-recallDetail').length, 0)
+  const title = textOf(byClass(tree, 'dshmm-recallTitle')[0])
+  assert.ok(title.includes('↩'))
+  assert.ok(title.includes('recallTitle{"count":5}'), 'the row counts every removed message')
+  assert.ok(title.includes('recallGroups{"count":2}'), 'a multi-tombstone batch also counts its spots')
+  assert.equal(tree.props['data-recall-seq'], 42, 'the card is anchored at the batch head')
+  assert.equal(tree.props['data-expanded'], 'false')
+
+  // Expanding reveals the batch id (shortened) and one row per tombstone.
+  const toggle = buttonsByClass(tree, 'dshmm-recallToggle')
+  assert.equal(toggle.length, 1)
+  assert.equal(toggle[0].props['aria-expanded'], 'false')
+  toggle[0].props.onClick()
+  const expanded = view.get()
+  assert.equal(expanded.props['data-expanded'], 'true')
+  assert.equal(byClass(expanded, 'dshmm-recallDetail').length, 1)
+  assert.equal(textOf(byClass(expanded, 'dshmm-recallDetailHead')[0]), 'batchLabel{"id":"batch-ab"}')
+  const rows = byClass(expanded, 'dshmm-recallDetailRow')
+  assert.equal(rows.length, 2)
+  assert.equal(textOf(rows[0]), '#42 · recallRestore')
+  assert.equal(textOf(rows[1]), '#43 · recallRestore')
+
+  // Collapsing hides the detail again.
+  buttonsByClass(view.get(), 'dshmm-recallToggle')[0].props.onClick()
+  assert.equal(byClass(view.get(), 'dshmm-recallDetail').length, 0)
+  assert.equal(view.get().props['data-expanded'], 'false')
+})
+
+test('client: the deleted card restores the whole batch and then stays queued', async () => {
   const loaded = await loadClient([userEvent(1), tombstoneEvent(2, [1])])
   const { component } = loaded.chatNode()
   const restoreCalls = []
-  const props = deletedCard()
-  props.recall = { restore: async (seq) => { restoreCalls.push(seq); return { result: { kind: 'success', text: 'queued' } } } }
+  const data = deletedCard({ tombstoneSeqs: [42, 43], groupCount: 2, totalCount: 3, restorableSeqs: [42, 43] })
+  const props = cardProps(data, {
+    restore: async (seqs) => { restoreCalls.push(seqs); return successRecall() },
+  })
 
   const view = loaded.react.render(component, props)
-  const before = findAll(view.get(), (node) => node.type === 'button')
+  const before = buttonsByClass(view.get(), 'dshmm-restore')
   assert.equal(before.length, 1)
   assert.equal(before[0].props.disabled, false)
   assert.equal(textOf(before[0]), 'recallRestore')
 
   await before[0].props.onClick()
-  assert.deepEqual(restoreCalls, [42])
-  const after = findAll(view.get(), (node) => node.type === 'button')
+  assert.deepEqual(restoreCalls, [[42, 43]], 'the whole restorable batch is queued in one call')
+  const after = buttonsByClass(view.get(), 'dshmm-restore')
   assert.equal(after[0].props.disabled, true, 'a queued restore disables the button instead of hiding the card')
   assert.equal(textOf(after[0]), 'recallQueued')
+})
+
+test('client: a partial batch queues only what can be restored', async () => {
+  const loaded = await loadClient([userEvent(1), tombstoneEvent(2, [1])])
+  const { component } = loaded.chatNode()
+  const restoreCalls = []
+  const data = deletedCard({ tombstoneSeqs: [42, 43], groupCount: 2, totalCount: 2, restorableSeqs: [42], partial: true })
+  const view = loaded.react.render(component, cardProps(data, {
+    restore: async (seqs) => { restoreCalls.push(seqs); return successRecall() },
+  }))
+
+  const meta = byClass(view.get(), 'dshmm-recallMeta')
+  assert.equal(meta.length, 1)
+  assert.equal(textOf(meta[0]), 'recallPartial{"done":1,"total":2}')
+  await buttonsByClass(view.get(), 'dshmm-restore')[0].props.onClick()
+  assert.deepEqual(restoreCalls, [[42]], 'a refused tombstone is left out so the batch cannot fail')
 })
 
 test('client: the card disables restore when it cannot run', async () => {
   const loaded = await loadClient([userEvent(1), tombstoneEvent(2, [1])])
   const { component } = loaded.chatNode()
   const cases = [
-    { card: { restorable: false, reason: 'tool' }, label: 'recallUnrestorable' },
+    { card: { restorable: false, restorableSeqs: [], reason: 'tool' }, label: 'recallUnrestorable' },
     { card: { pendingRestore: true }, label: 'recallQueued' },
   ]
   for (const { card, label } of cases) {
-    const view = loaded.react.render(component, { ...deletedCard(card) })
-    const buttons = findAll(view.get(), (node) => node.type === 'button')
+    const view = loaded.react.render(component, cardProps(deletedCard(card)))
+    const buttons = buttonsByClass(view.get(), 'dshmm-restore')
     assert.equal(buttons.length, 1)
     assert.equal(buttons[0].props.disabled, true)
     assert.equal(textOf(buttons[0]), label)
@@ -415,18 +570,16 @@ test('client: a failed restore shows the host result text in place', async () =>
   const { component } = loaded.chatNode()
 
   // Host-level refusal: the command result carries kind:'error' and the text.
-  const refused = deletedCard()
-  refused.recall = { restore: async () => ({ result: { kind: 'error', text: 'restore rejected' } }) }
+  const refused = cardProps(deletedCard(), { restore: async () => ({ result: { kind: 'error', text: 'restore rejected' } }) })
   const view = loaded.react.render(component, refused)
-  await findAll(view.get(), (node) => node.type === 'button')[0].props.onClick()
+  await buttonsByClass(view.get(), 'dshmm-restore')[0].props.onClick()
   assert.ok(textOf(view.get()).includes('restore rejected'))
-  assert.equal(findAll(view.get(), (node) => node.type === 'button')[0].props.disabled, false)
+  assert.equal(buttonsByClass(view.get(), 'dshmm-restore')[0].props.disabled, false)
 
   // Transport-level failure: the thrown message is the fallback.
-  const thrown = deletedCard()
-  thrown.recall = { restore: async () => { throw new Error('remote unavailable') } }
+  const thrown = cardProps(deletedCard(), { restore: async () => { throw new Error('remote unavailable') } })
   const thrownView = loaded.react.render(component, thrown)
-  await findAll(thrownView.get(), (node) => node.type === 'button')[0].props.onClick()
+  await buttonsByClass(thrownView.get(), 'dshmm-restore')[0].props.onClick()
   assert.ok(textOf(thrownView.get()).includes('remote unavailable'))
 })
 

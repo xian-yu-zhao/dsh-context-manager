@@ -1,6 +1,6 @@
 # 转录同步（Transcript sync）设计说明
 
-> 适用版本：`@xian-yu-zhao/dsh-context-manager` 1.10.0
+> 适用版本：`@xian-yu-zhao/dsh-context-manager` 1.11.0
 > 证据行号来自 DSH 0.2.2-rc.5 的 asar 源码（`@deepseek-ai/*`），只读引用；改版后若行号漂移，以函数/类型名为准。
 
 ## 1. 要解决的问题
@@ -12,7 +12,7 @@
 
 1.9.0 新增**转录同步**：把「已被删除 / 已被遮蔽」的行从聊天转录里一并隐藏，恢复后按语义重现。默认开启，可通过 patch 配置关掉回到 1.8.x 现状。
 
-**边界：只改客户端渲染。** 会话日志、模型 surface、墓碑、持久队列、ack、台账、`compact` 语义全部不受影响——隐藏只是不显示，不改数据。1.10.0 在同一 Definition 上补了**两相召回卡**（待生效卡 + 已移出卡，见第 8 节），同样只影响渲染，队列 / ack / 墓碑语义一行未改。
+**边界：只改客户端渲染。** 会话日志、模型 surface、墓碑、持久队列、ack、台账、`compact` 语义全部不受影响——隐藏只是不显示，不改数据。1.10.0 在同一 Definition 上补了**两相召回卡**（待生效卡 + 已移出卡，见第 8 节），同样只影响渲染，队列 / ack / 墓碑语义一行未改；1.11.0 把「已移出」相改成**按 batchId 折叠的组卡**（见第 13 节），并让**用户消息恢复可即时原位生效**（见第 14 节）——后者是宿主 `restoreMessages` 的写入时机变化，仍不动墓碑 / 队列 / ack 语义。长会话分页是宿主行为（见第 15 节），本插件只记录不改。
 
 ## 2. 为什么必须走 `exclusive` Definition
 
@@ -93,7 +93,7 @@ finalCallIds = { callId | ∃ T ∈ tombstoneSeqs，T 未被 assistant 恢复
 | 相 | 数据源 | 出现时机 | 文案 | 操作 |
 |---|---|---|---|---|
 | `pending`（待生效） | 未被 ack 的 `plugin:context-manager/pending`（含 legacy `plugin:message-manager/pending`） | **即时**，会话空闲也立刻出现 | 「已排队 · N 条 · 下一次请求生效」 | 只读，无恢复按钮 |
-| `deleted`（已移出） | 仍在 `foldSurface.nodes` 的 `developer/message` 墓碑（`isTombstone`）且未被 assistant 副本恢复 | 墓碑落地后（空闲删除 = 下一回合） | 「已移出上下文 · N 条 · ↩恢复」 | 一键恢复（走 `/ctxmgr restore`，诚实排队） |
+| `deleted`（已移出） | 仍在 `foldSurface.nodes` 的 `developer/message` 墓碑（`isTombstone`）且未被 assistant 副本恢复；**1.11.0 起同 `batchId` 折叠成一张组卡**（见第 13 节） | 墓碑落地后（空闲删除 = 下一回合） | 折叠行「↩ 已移出 {totalCount} 条 · {groupCount} 处」 | 一键恢复整组（走 `/ctxmgr restore seq,seq,…`；`partial` 只恢复可恢复项） |
 
 - ack 与宿主重放同口径：`plugin:context-manager/ack` 的 `data.pendingSeq` 删掉对应 pending 项。
 - **离表墓碑不出卡**：原位恢复、compaction 吞并、链式删除（tomb→tomb2）后墓碑已不在 `nodes` 里，`surfacedRecallCards` 天然不产出。已被 assistant 副本恢复的墓碑同样跳过（`parseRestoredTombstoneId`）。
@@ -119,11 +119,13 @@ finalCallIds = { callId | ∃ T ∈ tombstoneSeqs，T 未被 assistant 恢复
 ```js
 // pending（cards 以组首 recordSeq 为键）
 { phase:'pending', op:'delete'|'clean'|'restore'|'delete-turn', recordSeq, targetSeqs:[...], count, batchId? }
-// deleted（cards 以墓碑 seq 为键，surface 顺序）
-{ phase:'deleted', tombstoneSeq, count, restorable, pendingRestore, reason?:'appended'|'tool'|'missing'|'group', batchId? }
+// deleted（1.11.0 起是「一个批次」的组契约，cards 以 headSeq 为键，surface 顺序）
+{ phase:'deleted', batchId?, headSeq, tombstoneSeqs:[升序], groupCount, totalCount,
+  restorable, restorableSeqs, partial, pendingRestore, reason? }
+// 1.10.0 的旧形状（单墓碑）：{ phase:'deleted', tombstoneSeq, count, restorable, pendingRestore, reason?, batchId? }
 ```
 
-`count` 与弹窗 `deleted[].count` 同口径（墓碑 `sourceEventSeqs.length`）；`restorable` / `reason` 与 `deletedFromSurface` 分类一致，但**卡级粗判只用 region 原语**（`callIdOf` / `messageIdOf` 等），不把 `deletedFromSurface` 拖进 region——它的依赖在 `client.js` 是非 region 函数，拖进去会 const 重声明、`new vm.Script(client)` 直接红。
+`count` 与弹窗 `deleted[].count` 同口径（墓碑 `sourceEventSeqs.length`）；组卡里 `totalCount = Σ sourceEventSeqs.length`、`groupCount = tombstoneSeqs.length`，两者不同——一次清理可能把「多条墓碑、每条只含 1 条原文」折叠成 `groupCount = M`、`totalCount = N`。`restorable` / `reason` 与 `deletedFromSurface` 分类一致，但**卡级粗判只用 region 原语**（`callIdOf` / `messageIdOf` 等），不把 `deletedFromSurface` 拖进 region——它的依赖在 `client.js` 是非 region 函数，拖进去会 const 重声明、`new vm.Script(client)` 直接红。
 
 ### 8.4 渲染器注册契约（官方 keyed slot）
 
@@ -131,14 +133,16 @@ finalCallIds = { callId | ∃ T ∈ tombstoneSeqs，T 未被 assistant 恢复
 const RECALL_NODE_KIND = 'context-manager-recall'   // 命名空间化，防别的插件同名 key 覆盖
 ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
   { name:'conversation.chat.node', key:RECALL_NODE_KIND, locale:NS,
-    inject:(sessionId)=>({ recall:{ restore:(tombstoneSeq)=>manager.executeCommand(sessionId, '/ctxmgr restore '+tombstoneSeq) } }) },
+    inject:(sessionId)=>({ recall:{ restore:(seqs)=>manager.executeCommand(sessionId,
+      '/ctxmgr restore ' + (Array.isArray(seqs)?seqs:[seqs]).join(',')) } }) },
   RecallCardNodeView))
 ```
 
 - 注册放父 `apply` 里，用 `ctx.slots.inject` 自管生命周期（不套 effect）。
 - **恢复唯一官方执行面**是 `manager.executeCommand` → `remote.commands.execute(sessionId, line, [], signal)`，结果 `result.kind/text`；渲染器禁止自拼命令、直调 `session.append` 或绕 `remote.commands`。
-- 组件 `RecallCardNodeView`：props `{ node, t, recall }`，`data = node.data`，状态 `idle|busy|queued|error`。`phase='deleted'` 出「已移出上下文 · {count} 条」+ 恢复按钮，`disabled = restorable !== true || pendingRestore || busy`；`phase='pending'` 只读。样式走组件内 `<style>`（卸载即移除），类前缀 `dshmm-recall*`，只用 `--dsw-alias-*` token。
-- locale 新增 `recallTitle` / `recallPending` / `recallQueued` / `recallRestore` / `recallUnrestorable`（zh + en）。
+- `recall.restore` 自 1.11.0 接受**数组**（或逗号串）并拼成逗号列表——宿主 `restoreMessages` 本就接受多 seq，所以「一键恢复整组」是一条命令、一个批次；组件只传 `restorableSeqs`，避免 `planRestore` 被组内单个不可恢复墓碑整批抛错。
+- 组件 `RecallCardNodeView`：props `{ node, t, recall }`，`data = node.data`，状态 `idle|busy|queued|error`，另有 `expanded`（默认 `false`）。`phase='deleted'` 折叠成一行「↩ 已移出 {totalCount} 条」（`groupCount>1` 追加「· {groupCount} 处」）+ 恢复按钮 + chevron；`disabled = restorable !== true || pendingRestore || busy`；展开显示批次号前 8 位与各墓碑 `#seq · 可恢复性`。`phase='pending'` 只读、无按钮无 chevron。样式走组件内 `<style>`（卸载即移除），类前缀 `dshmm-recall*`，只用 `--dsw-alias-*` token。
+- locale 新增 `recallTitle` / `recallPending` / `recallQueued` / `recallRestore` / `recallUnrestorable`，1.11.0 再加 `recallGroups` / `recallPartial` / `recallExpand` / `recallCollapse`（zh + en）。
 
 ### 8.5 cards 进签名（防僵尸卡）
 
@@ -148,16 +152,17 @@ if (hiddenIds.size === 0 && hiddenCallIds.size === 0 && cardSignature === '') re
 return `${[...hiddenIds].sort().join('\0')}|${[...hiddenCallIds].sort().join('\0')}|${cardSignature}`
 
 // cardSignature: 按 seq 升序，只拼必要字段，不塞 preview 长文本
-`${phase}:${seq}:${count}:${restorable?1:0}:${pendingRestore?1:0}`
+// 1.11.0 起用组卡字段（旧形状的 count 用 ?? 兜底）
+`${phase}:${headSeq??recordSeq}:${groupCount??count}:${totalCount??count}:${restorable?1:0}:${pendingRestore?1:0}`
 ```
 
 理由：assistant 恢复只 append 一条 `restored-assistant-<seq>-…` 副本，`ids` / `callIds` 完全不变——cards 不进签名就会留下一张 `restorable: true` 的僵尸卡。原位恢复把墓碑换离表面 ⇒ `surfacedRecallCards` 不再产出 ⇒ cards 变 ⇒ 重注册 ⇒ `buildViewNode` 返回 `null` ⇒ 卡消失。性能：卡集合变化会触发全窗口重放，量级与 ids 变化相同。
 
 ### 8.6 恢复排队语义
 
-- 点恢复 → `remote.commands.execute` 立刻返回宿主排队文案（1.10.0 起该文案解释机制）；成功 ⇒ 卡显示「已排队 · 下一次请求生效」并禁用，**不乐观隐藏**，真正消失发生在下一回合重放后。
+- 点恢复 → `remote.commands.execute` 立刻返回宿主文案（1.10.0 起解释机制）；成功 ⇒ 卡显示「已排队」并禁用，**不乐观隐藏**，真正消失发生在下一回合重放后（1.11.0 起，纯 user 组卡的恢复是即时原位替换，卡的消失与行重现都在命令返回时；按钮仍按「已排队 → 禁用」的保守路径处理，下一次 window 变化时卡自然消失）。
 - 失败 ⇒ 就地显示宿主 `result.text`（例如墓碑已恢复、无可恢复记录），卡保持可点。
-- 恢复语义不变：user / developer 原位恢复，assistant 末尾副本，工具组整组重放。
+- 恢复语义不变：user / developer 原位恢复，assistant 末尾副本，工具组整组重放；1.11.0 起 user 可即时、其余仍排队（第 14 节）。
 
 ### 8.7 与隐藏规则的关系
 
@@ -196,7 +201,7 @@ return `${[...hiddenIds].sort().join('\0')}|${[...hiddenCallIds].sort().join('\0
 
 - 共享 region `// #region shared:hidden-transcript`：`core.js` 定稿并统一 `export`；`client.js` 逐字节内联同一 region（经典 script，region 内不能出现 `export`；客户端 bundle 只解析模块表，**不能** `import` / `require` core.js——`dsh-client-modules/src/client/system.ts:15-19,327-349`、`manifest.ts:383`）。
 - `test/shared.test.mjs` 用逐字节比较钉住两份 region 相等，并钉住每个共享函数恰好一份、`core.js` 导出表、`package.json` 的 `dsh.client.inject` 与 `client.js` 的 `apply` inject。
-- 宿主侧 `index.js` 只做三件事：import `isTombstone`（不再本地手写 duplicates）+ 写 settings 记录 + 排队返回文案补机制说明（只改 `text` 字符串）。墓碑、队列、ack、restore、compact、台账、`deleteMessages` / `deleteTurns` / `restoreMessages` 逻辑一行未动。
+- 宿主侧 `index.js` 只做四件事：import `isTombstone`（不再本地手写 duplicates）+ 写 settings 记录 + 排队返回文案补机制说明（只改 `text` 字符串）+ 1.11.0 在 `restoreMessages` 里加 user 即时分流（`planRestore` / `restoreOne` / `appendPending` / ack / 墓碑 / 队列重放 / compact / 台账其它逻辑一行未动）。
 
 ## 12. 残余限制（如实写在 README 里）
 
@@ -207,8 +212,99 @@ return `${[...hiddenIds].sort().join('\0')}|${[...hiddenCallIds].sort().join('\0
 - 不认领 `live-chunk`：插件队列闸门禁止删除正在流式的 step（`touchesOpenStep` → 排队到下次请求），墓碑落地时目标 step 早已结算、transient 已回收，闪现窗口实际不存在；
 - 其它插件若也 claim 同一 target 会撞车：注册 try/catch 降级为「不隐藏 + warn」，不冒泡主插件（本机 profile 13 个插件目前零 `exclusive` 使用）；
 - 卡片属于 Transcript sync：`syncTranscript: false` 时既不隐藏也不出卡；待生效卡一批次一张（同 batchId 折叠），空闲时 `location` 为 unresolved（独立根尾部）；keyed slot 若拒绝未知 kind 会兜底 `JsonBlock` 而非静默消失。
+- 1.11.0：组卡只折叠**转录**，弹窗「已删除」区仍每墓碑一行（`cardOfTombstone` 只用于与 pending 批次去重）；`partial` 组卡只恢复 `restorableSeqs`，不可恢复项保持原状、不会因整批被拒而「恢复失败」。
+- 1.11.0：即时恢复**仅限 user/message**（且排除 `compact-checkpoint`）；助记规则——看到 `developer` / `assistant` / 工具组就排队，写的时候没有开放 turn/step 会写坏日志格式。
+- 只作用于**已加载窗口**（第 15 节）：长会话前几轮默认不渲染，滚上去 `prepend` 后才出现卡与隐藏；窗口外目标落 `missingSeqs`，不猜、不误藏。
 
-## 13. 证据行号索引
+## 13. 组卡折叠（1.11.0）
+
+### 13.1 要解决的问题
+
+10.0 的 `surfacedRecallCards` **每个墓碑一张卡**。一次 `clean` 或 `delete a,b,c` 会写同一 `batchId` 的 N 个墓碑，转录里就在原位置叠 N 行召回卡——批量清理长会话时几乎等于刷屏，而且每张卡都重复「已移出 + 恢复」。
+
+### 13.2 折叠规则（core region，零依赖）
+
+- 仍只对 `foldSurface().nodes` 里、`isTombstone`、未被 assistant 副本恢复（`parseRestoredTombstoneId`）的墓碑出卡；离表（原位恢复 / compaction 吞并 / 链式删除）天然不产出。
+- **有 `batchId`**：同 `batchId` 的全部在表墓碑合并成一组，`headSeq = 组内最小 seq`（不是「首个遇到」的——批次可能跨过别的事件）；成员列表按 seq 升序稳定化。
+- **无 `batchId`（1.10.0 之前的旧墓碑）**：自身即一组，`headSeq = 自身 seq`。
+- `cards` 的键只有 `headSeq`；**非 head 墓碑不进 cards**，于是 `createTranscriptHideDefinition.buildViewNode` 对它返回 `null`——但它的 `match` 仍被 `tomb:${seq}` 认领（`exclusive: true`），所以宿主的 `developerMessageDefinition` 收不到它，不会渲染成空的 context 行（1.10.0 的隐藏收益不丢）。
+
+### 13.3 组卡契约（`phase:'deleted'`）
+
+| 字段 | 含义 | 备注 |
+|---|---|---|
+| `batchId?` | 产生这批墓碑的那次操作 | 旧墓碑无此字段 |
+| `headSeq` | 组内最小墓碑 seq | `cards` 的键、节点 `anchorSeq` |
+| `tombstoneSeqs` | 组内墓碑 seq，升序 | 展开明细的数据源 |
+| `groupCount` | `tombstoneSeqs.length`（几处删除记录） | 决定是否显示「· N 处」与是否有 chevron 明细 |
+| `totalCount` | `Σ sourceEventSeqs.length`（合计移出几条原文） | 折叠行的主数字 |
+| `restorable` | `restorableSeqs.length > 0` | 组内至少一条可恢复 |
+| `restorableSeqs` | 逐个用 `tombstoneRestorableOf` 粗判为可恢复的墓碑 seq | 恢复按钮**只传这些** |
+| `partial` | `restorableSeqs.length < groupCount` | 行内提示「{done}/{total} 可恢复」 |
+| `pendingRestore` | 组内任一墓碑命中未 ack 的 restore pending | 沿用 1.10.0 的自回填 |
+| `reason?` | 组内首个非空 `reason`（`appended` / `tool` / `missing` / `group`） | 全部不可恢复时显示 |
+
+纯函数、零依赖、不抛、不改输入；`bySeq` 仍返回 fold 原始 Map（隐藏集与下钻继续用它）。
+
+### 13.4 渲染与恢复
+
+- 默认**折叠一行**：「↩ 已移出 {totalCount} 条」（`groupCount>1` 时「· {groupCount} 处」）+ 恢复按钮 + `▸/▾` chevron。
+- 展开：批次号前 8 位 + 每个墓碑 `#seq · 可恢复性`（可恢复 → 「↩ 恢复」，否则 `reason` 对应文案）；不塞长 preview。
+- 恢复：`recall.restore(card.restorableSeqs)` → `/ctxmgr restore seq,seq,…` 一条命令排队整组；`partial` 只提交可恢复项，**避免 `planRestore` 因单条不可恢复把整批抛错**。成功仍显示「已排队」并禁用，不做乐观隐藏；失败就地显示宿主 `result.text`。
+- `cardSignatureOf` 纳入 `headSeq` / `groupCount` / `totalCount`，cards 仍进 Definition 签名——组内成员变化（例如其中一条被原位恢复离表）会改变签名、触发重注册，`buildViewNode` 重新查表，不会留下过期的可恢复组卡。
+- 弹窗**本轮不改**：`deleted` 区仍每墓碑一行（刷屏指的是转录），只是用 `cardOfTombstone` 把成员 seq 映射回批次卡，以便和 pending 批次去重、给行取可恢复性；「待生效」区不变。
+
+## 14. user 消息即时恢复（1.11.0）
+
+### 14.1 格式事实
+
+| 表面类型 | 需要开放 turn+step？ | 证据 | 恢复方式 |
+|---|---|---|---|
+| `user/message` | **否**（唯一例外） | `dsh-session-format-v3-to-v4/src/relationships.ts:8` 的 `STEP_EVENT_TYPES` 不含 `user`；`:322-326` 的 user 分支接受无 turn/step 坐标的消息 | 可即时原位 `replace` |
+| `developer/message` | 是 | 空墓碑 replace 必须在开放步骤内，否则加载时校验失败 | 排队到下一回合步骤 |
+| `assistant/message`（恢复副本） | 是 | 副本要带 `current.turn/step` | 排队、追加到末尾 |
+| 工具组 | 是 | `tool/call` + `tool/result` 成对重放 | 排队、末尾重放 |
+
+结论：**只有 user 可以即时**。developer / assistant / 工具组在会话空闲时没有可安全写入的步骤，写入会写坏日志格式（加载时爆发），因此必须排队。
+
+### 14.2 分流实现（index.js `restoreMessages`）
+
+- `accepted` 收集完（含 `planRestore` 预校验）后取 `openStepOf(session)`，逐条看 `plan.kind`：
+  - `kind === 'user'` 且**不是** `compact-checkpoint`（`plan.original.data.source.kind === 'compact-checkpoint'` 属于官方压缩引擎，必须与其开放 compaction span 一起重建）→ `instant`；
+  - 其余 → `queued`。
+- `instant` 逐条 `restoreOne(session, seq, open?.turn, open?.step)`（user 分支不读坐标，传 `undefined` 安全）并立刻 `appendBatchLedger({ op:'undo', result:'applied', … })`；**不写 pending、不 `ensureAgentListener`**。
+- 只有 `queued` 走原 `appendPending('restore')` + `ensureAgentListener` 循环（`added` 只统计新入队项）。
+- 返回 `{ instant, queued: boolean, count, text }`；文案拆两半（见 14.3）；`accepted` 为空仍抛「没有可恢复的删除记录」。
+- 台账：`undoBatch` 不再写死 `applied`，改为 `result.queued ? 'queued' : 'applied'`——纯 user 批次的撤销即时落地记 `applied`，含助手/工具/开发者恢复的记 `queued`（`reason` 仍记被撤销的原批次）。
+- 幂等：即时恢复后墓碑立刻离表，`planRestore:598` 的「已不在当前表面」检查自然拒绝二次恢复。
+
+### 14.3 文案
+
+- 纯 user 批次：「已即时恢复 N 条用户消息（原位替换）：用户消息是唯一不受「回合步骤」约束的类型，所以它们已经直接回到模型上下文，无需等到下一回合。」
+- 混合批次：「已即时恢复 N 条用户消息（原位替换）；其余 M 条已加入恢复队列，下一回合生效（助手/工具/开发者消息须写在回合步骤内）。」——已入队的不重复入队时再补一句。
+- 纯排队批次维持 1.10.0 的机制说明（不承诺即时）。
+
+## 15. 长会话窗口分页（宿主行为，1.11.0 只记录不改）
+
+### 15.1 客户端只加载最近事件窗口
+
+DSH Web 客户端**不加载整条会话**：一次打开只拉尾部一页（`sessions/session.ts:419`「First open: pull the tail page」），窗口是「连续的一段最近事件」，用 `hasMore` 表示还有更早的历史（`contract/events.ts:109-114`）。
+
+- `hasMore` 在窗口快照上（`contract/events.ts:111`，`windowSnapshot(:79-95)` 传入），首屏 `replace(entries, hasMore)`（`:148-151`），`hasMore=false` 表示已到历史开头。
+- 更早的历史只能靠 `loadOlder`：它向宿主取**一页更早的连续事件**，再 `prepend` 到窗口（`contract/events.ts:153-161`「Prepend one older contiguous page」）；每页至少扩展 50 条消息与 2 个 turn start、最多 500 条消息（`contract/session.ts:132-140`）。
+- 触发点在 UI：聊天流顶部有「加载更早」按钮（`dsh-client-ui-chat/src/client/chat/ChatView.tsx:253-271`，文案 `chat.loadOlder` = 「加载更早」/“Load earlier”，`locale.ts:94,308`）；滚到已加载窗口顶部也会自动触发（`use-chat-navigation.ts:145-198` 的 `checkHistory`：`input.hasMore` + `viewport.confirmHistoryStart()` → `input.loadOlder()`）。
+- 装配层把 `prepend` 当作增量：`assembly.ts:109-121` 区分 `replaceWindow` / `prepend`，`assembler.ts:352-361` 把新页拼在实际转录前面。
+
+**结论**：长会话的前几轮默认**不渲染**，往上滑动（或点「加载更早」）触发 `loadOlder` → `prepend` 后才显示更早轮次。
+
+### 15.2 对本插件的影响（off-window 安全降级）
+
+- 召回卡、隐藏集、弹窗列表都从 `binding.eventSource.getSnapshot()`（`client.js` `useSessionWindow`）的**已加载窗口** fold 出来，所以窗口外的墓碑/原始行既看不到、也不会被误处理。
+- 窗口外的目标在隐藏集里落进 `missingSeqs`（`client.js:228,306,434`）：只记「原文不在窗口」，**不猜、不隐藏活消息**；窗口随 `prepend` 长大后重 fold，命中即可正常隐藏/出卡。
+- 副作用：跨窗口边界的整轮 assistant 门控会保守跳过（`turn/start` 不在窗口就保持可见）；`prepend` 本身会改变窗口 revision → 重 fold，卡与隐藏集自然刷新，不需要额外监听。
+- **本版不改宿主分页**：这是 DSH 客户端行为，插件只如实记录（「以后再看」）。想立刻看到更早轮次的卡片，就先往上滚加载。
+
+## 16. 证据行号索引
 
 | 结论 | 证据 |
 |------|------|
@@ -236,3 +332,11 @@ return `${[...hiddenIds].sort().join('\0')}|${[...hiddenCallIds].sort().join('\0
 | ChatNodeSeat 按 `node.kind` 找渲染器，未注册兜底 JsonBlock | `ChatNodeSeat.tsx:166-176` |
 | 宿主 keyed 渲染器注册样例 | `register-node-renderers.ts:41-55,64-69` |
 | 宿主 chatNode() 手拼节点样例 | `conversation-nodes/common.ts:52-74` |
+| **user 是唯一免 turn/step 的表面类型** | `dsh-session-format-v3-to-v4/src/relationships.ts:8`（`STEP_EVENT_TYPES` 不含 user）、`:322-326`（user 分支接受无坐标消息） |
+| 组卡折叠（本仓库实现） | `core.js:603-686`（`surfacedRecallCards`：按 batchId 分组 / headSeq 锚定 / restorableSeqs / partial）、`client.js:1482-1628`（`RecallCardNodeView` 折叠行 + 明细） |
+| 首屏只拉尾部页 | `dsh-api-session-controller/src/client/sessions/session.ts:419-437`（`open()`「pull the tail page」、`loadOlder` 走 `events.prepend`） |
+| `loadOlder` 每页界限 | `.../client/contract/session.ts:132-140`（≥50 条消息 + 2 个 turn start，上限 500 条） |
+| `hasMore` / `replace` / `prepend` / `append` 语义 | `.../client/contract/events.ts:79-95,109-117,148-174`（`prepend` = 「one older contiguous page」，`hasMore` = 还有更早历史） |
+| 装配层区分 `replaceWindow` / `prepend` | `dsh-client-ui-conversation/src/client/conversation/assembly.ts:109-121`、`assembler.ts:352-361` |
+| 顶部「加载更早」按钮 | `dsh-client-ui-chat/src/client/chat/ChatView.tsx:253-271`；文案 `locale.ts:94`（加载更早）/`:308`（Load earlier） |
+| 滚到窗口顶部自动加载 | `dsh-client-ui-chat/src/client/chat/use-chat-navigation.ts:145-198`（`checkHistory`：`hasMore` + `confirmHistoryStart()` → `loadOlder()`） |
