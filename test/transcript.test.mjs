@@ -11,6 +11,8 @@ const {
   isTombstone,
   messageIdOf,
   parseRestoredTombstoneId,
+  pendingRecallCards,
+  surfacedRecallCards,
   TOMBSTONE_KIND,
 } = await import(new URL('../core.js', import.meta.url).href)
 
@@ -40,6 +42,23 @@ const devRestore = (seq, turn, tombstoneSeq) => ev(seq, 'developer/message', tur
 const assistantCopy = (seq, turn, tombstoneSeq, uuid = 'copy') => ev(seq, 'assistant/message', turn,
   { message: { id: `restored-assistant-${tombstoneSeq}-${uuid}`, role: 'assistant', content: text(40), source: {} } })
 const toolCalls = (...ids) => ids.map((id) => ({ type: 'tool-call', id, name: 'read', arguments: '{}' }))
+const devToolChange = (seq, turn, type = 'tool-addition') => ev(seq, 'developer/message', turn,
+  { message: { id: `d${seq}`, role: 'developer', content: [{ type, toolName: 'x' }], source: { kind: 'system' } } })
+/** A durable queue record: plugin records carry no surfaceOp and no turn/step. */
+const pendingRec = (seq, op, targetSeq, batchId = undefined, type = 'plugin:context-manager/pending') => ({
+  seq,
+  type,
+  time: 1700000000000 + seq,
+  data: { op, targetSeq, ...batchId === undefined ? {} : { batchId } },
+  ignorable: true,
+})
+const ackRec = (seq, pendingSeq, type = 'plugin:context-manager/ack') => ({
+  seq,
+  type,
+  time: 1700000000000 + seq,
+  data: { pendingSeq, result: 'applied' },
+  ignorable: true,
+})
 
 // ---------------------------------------------------------------- primitives
 
@@ -426,10 +445,322 @@ test('core.js region: no export keyword, no settings identifier', () => {
 
 test('core.js exports: the region helpers stay re-exported under their old names', async () => {
   const core = await import(new URL('../core.js', import.meta.url).href)
-  for (const name of ['foldSurface', 'isTombstone', 'isTombstoneKind', 'parseRestoredTombstoneId', 'messageIdOf', 'callIdOf', 'hiddenTranscriptEntries', 'TOMBSTONE_KIND', 'SURFACE_TYPES']) {
+  for (const name of ['foldSurface', 'isTombstone', 'isTombstoneKind', 'parseRestoredTombstoneId', 'messageIdOf', 'callIdOf', 'hiddenTranscriptEntries', 'surfacedRecallCards', 'pendingRecallCards', 'TOMBSTONE_KIND', 'SURFACE_TYPES']) {
     assert.ok(core[name] !== undefined, `${name} must be exported from core.js`)
   }
   assert.equal(parseRestoredTombstoneId('restored-assistant-7-abc'), 7)
   assert.equal(parseRestoredTombstoneId('restored-assistant-'), undefined)
   assert.equal(isTombstone(tomb(1, 0, [2])), true)
+})
+
+// ------------------------------------------------------- recall cards: deleted phase
+
+/** Surface cards of one window, keyed by tombstone seq. */
+const cardsOf = (events) => surfacedRecallCards(events).cards
+
+test('surfacedRecallCards: a tombstone on the surface cards as a deleted record', () => {
+  const events = [turnStart(0, 0), user(1, 0), tomb(2, 0, [1])]
+  const surfaced = surfacedRecallCards(events)
+  assert.equal(surfaced.cards.size, 1)
+  assert.deepEqual(surfaced.cards.get(2), {
+    phase: 'deleted',
+    tombstoneSeq: 2,
+    count: 1,
+    restorable: true,
+    pendingRestore: false,
+  })
+  assert.equal(surfaced.bySeq.get(2).seq, 2, 'bySeq resolves the tombstone back to its event')
+})
+
+test('surfacedRecallCards: count is the source list length and batchId is passed through', () => {
+  const events = [
+    turnStart(0, 0), user(1, 0), asstCalls(2, 0, 'c1'), toolRes(3, 0, 'c1'),
+    tomb(4, 0, [2, 3], { kind: TOMBSTONE_KIND, batchId: 'abcdef1234567890' }),
+  ]
+  const card = cardsOf(events).get(4)
+  assert.equal(card.count, 2)
+  assert.equal(card.batchId, 'abcdef1234567890')
+  assert.equal(card.restorable, true)
+  assert.equal(card.reason, 'appended')
+})
+
+test('surfacedRecallCards: a legacy message-manager tombstone cards the same way', () => {
+  const events = [turnStart(0, 0), user(1, 0), tomb(2, 0, [1], { kind: 'message-manager' })]
+  const card = cardsOf(events).get(2)
+  assert.equal(card.phase, 'deleted')
+  assert.equal(card.batchId, undefined, 'a legacy tombstone carries no batch id')
+  assert.equal(card.restorable, true)
+})
+
+test('surfacedRecallCards: an empty or malformed window cards nothing and never throws', () => {
+  for (const input of [undefined, null, 42, 'x', {}, [null, 42, 'x', {}, { seq: 'no' }, { seq: 1.5 }]]) {
+    const surfaced = surfacedRecallCards(input)
+    assert.equal(surfaced.cards.size, 0)
+    assert.equal(surfaced.bySeq.size, 0)
+  }
+})
+
+test('surfacedRecallCards: wrapped window entries and bare events agree, transients are dropped', () => {
+  const events = [turnStart(0, 0), user(1, 0), tomb(2, 0, [1])]
+  const wrapped = [
+    ...events.map((event) => ({ type: 'event', event })),
+    { type: 'transient', event: asst(9, 0) },
+  ]
+  assert.deepEqual([...cardsOf(wrapped)], [...cardsOf(events)])
+})
+
+test('surfacedRecallCards: the helper never mutates its input', () => {
+  const events = [turnStart(0, 0), user(1, 0), tomb(2, 0, [1]), pendingRec(3, 'restore', 2)]
+  const snapshot = JSON.stringify(events)
+  Object.freeze(events)
+  for (const event of events) Object.freeze(event)
+  surfacedRecallCards(events)
+  pendingRecallCards(events)
+  assert.equal(JSON.stringify(events), snapshot, 'both card projections are read-only')
+})
+
+// --------------------------------------------------- recall cards: leaving the surface
+
+test('surfacedRecallCards: a chained tombstone off the surface produces no card', () => {
+  // 3 replaces 2, so the older tombstone no longer owns a slot.
+  const events = [turnStart(0, 0), user(1, 0), tomb(2, 0, [1]), tomb(3, 0, [2])]
+  const cards = cardsOf(events)
+  assert.equal(cards.has(2), false, 'a shadowed tombstone is not addressable any more')
+  assert.equal(cards.size, 1)
+  assert.equal(cards.get(3).tombstoneSeq, 3)
+})
+
+test('surfacedRecallCards: a tombstone swallowed by compaction produces no card', () => {
+  const compaction = ev(4, 'developer/message', 0,
+    { message: { id: 'compact-4', role: 'developer', content: text(30), source: { kind: 'compaction' } } },
+    { surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 }, sourceEventSeqs: [1, 3] })
+  const events = [turnStart(0, 0), user(1, 0), asst(2, 0), tomb(3, 0, [2]), compaction]
+  assert.equal(cardsOf(events).size, 0, 'the deletion is detached, so the transcript shows no card')
+})
+
+// ------------------------------------------------------------- recall cards: restores
+
+test('surfacedRecallCards: an assistant restore copy suppresses the card', () => {
+  const events = [turnStart(0, 0), user(1, 0), asst(2, 0), tomb(3, 0, [2]), assistantCopy(4, 0, 3)]
+  assert.equal(cardsOf(events).size, 0, 'the copy already re-materialised the content')
+})
+
+test('surfacedRecallCards: an in-place developer restore suppresses the card', () => {
+  const events = [turnStart(0, 0), dev(1, 0), tomb(2, 0, [1]), devRestore(3, 0, 2)]
+  assert.equal(cardsOf(events).size, 0)
+})
+
+test('surfacedRecallCards: an in-place user restore suppresses the card', () => {
+  const events = [turnStart(0, 0), user(1, 0), tomb(2, 0, [1]), userRestore(3, 0, 2)]
+  const cards = cardsOf(events)
+  assert.equal(cards.has(2), false, 'the tombstone left the surface, so no card remains')
+})
+
+test('surfacedRecallCards: a restore copy in the window suppresses the card even off-surface', () => {
+  // The copy is appended after the tombstone; matching it by message id keeps
+  // the card from resurfacing as a phantom restorable record.
+  const events = [
+    turnStart(0, 0), user(1, 0), asstCalls(2, 0, 'c1'), toolRes(3, 0, 'c1'),
+    tomb(4, 0, [2, 3]), assistantCopy(5, 0, 4),
+  ]
+  assert.equal(cardsOf(events).size, 0)
+})
+
+// ------------------------------------------------------- recall cards: restorable matrix
+
+test('surfacedRecallCards: a single user row is restorable in place', () => {
+  const card = cardsOf([turnStart(0, 0), user(1, 0), tomb(2, 0, [1])]).get(2)
+  assert.equal(card.restorable, true)
+  assert.equal('reason' in card, false, 'an in-place restore needs no reason code')
+})
+
+test('surfacedRecallCards: a plain developer row is restorable, one with a tool change is not', () => {
+  const plain = cardsOf([turnStart(0, 0), dev(1, 0), tomb(2, 0, [1])]).get(2)
+  assert.equal(plain.restorable, true)
+  const changed = cardsOf([turnStart(0, 0), devToolChange(1, 0), tomb(2, 0, [1])]).get(2)
+  assert.equal(changed.restorable, false)
+  assert.equal(changed.reason, 'group')
+})
+
+test('surfacedRecallCards: a lone assistant text row restores at the tail', () => {
+  const card = cardsOf([turnStart(0, 0), asst(1, 0), tomb(2, 0, [1])]).get(2)
+  assert.equal(card.restorable, true)
+  assert.equal(card.reason, 'appended')
+})
+
+test('surfacedRecallCards: a lone assistant with tool calls is not restorable alone', () => {
+  const card = cardsOf([turnStart(0, 0), asstCalls(1, 0, 'c1'), tomb(2, 0, [1])]).get(2)
+  assert.equal(card.restorable, false)
+  assert.equal(card.reason, 'group')
+})
+
+test('surfacedRecallCards: a lone tool row is not restorable', () => {
+  const card = cardsOf([turnStart(0, 0), toolRes(1, 0, 'c1'), tomb(2, 0, [1])]).get(2)
+  assert.equal(card.restorable, false)
+  assert.equal(card.reason, 'tool')
+})
+
+test('surfacedRecallCards: a complete assistant+results group restores at the tail', () => {
+  const events = [turnStart(0, 0), asstCalls(1, 0, 'c1'), toolRes(2, 0, 'c1'), tomb(3, 0, [1, 2])]
+  const card = cardsOf(events).get(3)
+  assert.equal(card.count, 2)
+  assert.equal(card.restorable, true)
+  assert.equal(card.reason, 'appended')
+})
+
+test('surfacedRecallCards: a group whose result ids do not match is not restorable', () => {
+  const events = [turnStart(0, 0), asstCalls(1, 0, 'c1'), toolRes(2, 0, 'c2'), tomb(3, 0, [1, 2])]
+  const card = cardsOf(events).get(3)
+  assert.equal(card.restorable, false)
+  assert.equal(card.reason, 'group')
+})
+
+test('surfacedRecallCards: a group with a missing pointer is not restorable', () => {
+  // The tombstone names three originals but only two are in the window, so the
+  // restore verdict must refuse with the same code the modal reports. Its
+  // surface bounds stay resolvable so the card itself still exists.
+  const gapTomb = ev(4, 'developer/message', 0,
+    { message: { id: 'tomb-4', role: 'developer', content: [], source: { kind: TOMBSTONE_KIND } } },
+    { surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 }, sourceEventSeqs: [1, 2, 99] })
+  const events = [turnStart(0, 0), asstCalls(1, 0, 'c1'), toolRes(2, 0, 'c1'), gapTomb]
+  const card = cardsOf(events).get(4)
+  assert.equal(card.count, 3)
+  assert.equal(card.restorable, false)
+  assert.equal(card.reason, 'missing')
+})
+
+test('surfacedRecallCards: restorable verdicts agree with deletedFromSurface', () => {
+  // One shared classification: the modal record and the card must never tell
+  // the user two different things about the same tombstone.
+  const cases = [
+    [turnStart(0, 0), user(1, 0), tomb(2, 0, [1])],
+    [turnStart(0, 0), devToolChange(1, 0), tomb(2, 0, [1])],
+    [turnStart(0, 0), asst(1, 0), tomb(2, 0, [1])],
+    [turnStart(0, 0), asstCalls(1, 0, 'c1'), tomb(2, 0, [1])],
+    [turnStart(0, 0), toolRes(1, 0, 'c1'), tomb(2, 0, [1])],
+    [turnStart(0, 0), asstCalls(1, 0, 'c1'), toolRes(2, 0, 'c1'), tomb(3, 0, [1, 2])],
+    [turnStart(0, 0), asstCalls(1, 0, 'c1'), toolRes(2, 0, 'c2'), tomb(3, 0, [1, 2])],
+  ]
+  for (const events of cases) {
+    const folded = foldSurface(events)
+    const surfaceEvents = folded.nodes.map((seq) => folded.bySeq.get(seq))
+    const record = deletedFromSurface(surfaceEvents, folded.bySeq)[0]
+    const card = cardsOf(events).get(record.tombstoneSeq)
+    assert.equal(card.restorable, record.restorable, `restorable agrees for #${record.tombstoneSeq}`)
+    if (record.restorable === false || record.reason === 'appended') {
+      assert.equal(card.reason ?? '', record.reason, `reason agrees for #${record.tombstoneSeq}`)
+    }
+  }
+})
+
+// -------------------------------------------------------- recall cards: pending phase
+
+test('pendingRecallCards: an unacknowledged queue record cards as pending', () => {
+  const events = [pendingRec(1, 'delete', 11, 'batch0001')]
+  const pending = pendingRecallCards(events)
+  assert.equal(pending.groups.length, 1)
+  assert.equal(pending.cards.size, 1)
+  assert.deepEqual(pending.cards.get(1), {
+    phase: 'pending',
+    op: 'delete',
+    recordSeq: 1,
+    targetSeqs: [11],
+    count: 1,
+    batchId: 'batch0001',
+  })
+  assert.equal(pending.pendingRestoreByTomb.size, 0)
+})
+
+test('pendingRecallCards: an acknowledged queue record cards nothing', () => {
+  const events = [pendingRec(1, 'delete', 11, 'batch0001'), ackRec(2, 1)]
+  const pending = pendingRecallCards(events)
+  assert.equal(pending.groups.length, 0)
+  assert.equal(pending.cards.size, 0)
+})
+
+test('pendingRecallCards: consecutive records of one batch fold into one card at the group head', () => {
+  const events = [pendingRec(1, 'delete', 11, 'batch0001'), pendingRec(2, 'delete', 12, 'batch0001')]
+  const pending = pendingRecallCards(events)
+  assert.equal(pending.groups.length, 1)
+  assert.equal(pending.cards.size, 1, 'only the group head is carded')
+  const card = pending.cards.get(1)
+  assert.deepEqual(card.targetSeqs, [11, 12])
+  assert.equal(card.count, 2)
+  assert.equal(pending.cards.has(2), false)
+})
+
+test('pendingRecallCards: a different op or batch starts a new card', () => {
+  const events = [
+    pendingRec(1, 'delete', 11, 'batch0001'),
+    pendingRec(2, 'restore', 21, 'batch0002'),
+    pendingRec(3, 'delete', 12, 'batch0001'),
+  ]
+  const pending = pendingRecallCards(events)
+  assert.equal(pending.cards.size, 3, 'the batch is not contiguous any more')
+  assert.deepEqual([...pending.cards.keys()], [1, 2, 3])
+})
+
+test('pendingRecallCards: a record without a batchId never folds into another', () => {
+  const events = [pendingRec(1, 'delete', 11), pendingRec(2, 'delete', 12)]
+  const pending = pendingRecallCards(events)
+  assert.equal(pending.cards.size, 2, 'op alone is not proof of one user action')
+})
+
+test('pendingRecallCards: legacy message-manager records stay readable', () => {
+  const events = [
+    pendingRec(1, 'delete', 11, 'legacy01', 'plugin:message-manager/pending'),
+    ackRec(2, 1, 'plugin:message-manager/ack'),
+    pendingRec(3, 'delete', 12, 'legacy02', 'plugin:message-manager/pending'),
+  ]
+  const pending = pendingRecallCards(events)
+  assert.deepEqual([...pending.cards.keys()], [3], 'the legacy ack retired the first record')
+})
+
+test('pendingRecallCards: malformed records are skipped without throwing', () => {
+  const events = [
+    { type: 'plugin:context-manager/pending', seq: 5, data: { op: 'purge', targetSeq: 1 } },
+    { type: 'plugin:context-manager/pending', seq: 6, data: { targetSeq: 1 } },
+    { type: 'plugin:context-manager/pending', seq: 7, data: { op: 'delete', targetSeq: 'x' } },
+    { type: 'plugin:context-manager/ack', seq: 8, data: {} },
+    null, 42, 'x', {},
+  ]
+  const pending = pendingRecallCards(events)
+  assert.equal(pending.groups.length, 0)
+  assert.equal(pending.cards.size, 0)
+  assert.equal(pending.pendingRestoreByTomb.size, 0)
+  for (const input of [undefined, null, 42, 'x', {}]) {
+    assert.equal(pendingRecallCards(input).cards.size, 0)
+  }
+})
+
+// ------------------------------------------------- recall cards: pending restore badge
+
+test('surfacedRecallCards: a queued restore marks the deleted card as pendingRestore', () => {
+  const events = [turnStart(0, 0), user(1, 0), tomb(2, 0, [1]), pendingRec(3, 'restore', 2)]
+  const surfaced = surfacedRecallCards(events)
+  const card = surfaced.cards.get(2)
+  assert.equal(card.restorable, true)
+  assert.equal(card.pendingRestore, true)
+  const pending = pendingRecallCards(events)
+  assert.equal(pending.pendingRestoreByTomb.get(2), true, 'the badge map names the tombstone')
+  assert.equal(pending.cards.get(3).op, 'restore')
+})
+
+test('surfacedRecallCards: an acknowledged restore releases the badge', () => {
+  const events = [
+    turnStart(0, 0), user(1, 0), tomb(2, 0, [1]),
+    pendingRec(3, 'restore', 2), ackRec(4, 3),
+  ]
+  assert.equal(cardsOf(events).get(2).pendingRestore, false)
+  assert.equal(pendingRecallCards(events).pendingRestoreByTomb.size, 0)
+})
+
+test('surfacedRecallCards: a queued restore for another tombstone does not badge this card', () => {
+  const events = [
+    turnStart(0, 0), user(1, 0), tomb(2, 0, [1]), user(4, 0), tomb(5, 0, [4]),
+    pendingRec(6, 'restore', 5),
+  ]
+  const cards = cardsOf(events)
+  assert.equal(cards.get(2).pendingRestore, false)
+  assert.equal(cards.get(5).pendingRestore, true)
 })

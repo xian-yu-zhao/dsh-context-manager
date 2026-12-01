@@ -4,7 +4,7 @@ A DSH (DeepSeek Harness) plugin that adds a **Context manager** entry to the ses
 
 *中文定位：在会话标题栏增加「上下文管理」入口，按条或按整轮移除模型上下文，之后还能恢复；原始会话日志、聊天记录与审计数据始终保留。*
 
-- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.9.0` · License: MIT
+- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.10.0` · License: MIT
 - Type: Cordis bundle (Host half + Web Client half), plain JavaScript, **no build step, no third-party dependencies**
 - Compatible with DSH `0.2.1-rc.2` and above (`0.2.2-rc.5` verified)
 
@@ -20,9 +20,9 @@ Long sessions accumulate error logs, pasted code, failed instructions, verbose t
 
 | Source | `target` value | Notes |
 |--------|----------------|-------|
-| npm (primary) | `@xian-yu-zhao/dsh-context-manager@1.9.0` | Published on [npm](https://www.npmjs.com/package/@xian-yu-zhao/dsh-context-manager) with `access: public`; omit the version to take `latest` |
+| npm (primary) | `@xian-yu-zhao/dsh-context-manager@1.10.0` | Published on [npm](https://www.npmjs.com/package/@xian-yu-zhao/dsh-context-manager) with `access: public`; omit the version to take `latest` |
 | GitHub | `github:xian-yu-zhao/dsh-context-manager` | Same code straight from the repo; use when the registry is unreachable |
-| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-1.9.0.tgz` | Release asset / `npm pack` |
+| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-1.10.0.tgz` | Release asset / `npm pack` |
 | Local dir | `link:C:\path\to\dsh-context-manager` | Dev install; reinstall to pick up Host edits |
 
 Refresh the Web page (F5) or restart after installing — a list icon appears on the right of the session title bar.
@@ -32,12 +32,12 @@ Migrating from the deprecated `dsh-message-manager` (1.5.0) or from the unscoped
 ```text
 plugin_manager remove_bundle target=dsh-message-manager
 plugin_manager remove_bundle target=dsh-context-manager
-plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.9.0
+plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.10.0
 ```
 
 The bundle id stays `include:context-manager` and the session log format is unchanged, so old tombstones (`kind: message-manager`) and queued records (`plugin:message-manager/pending` / `ack`) are read as before — no log cleanup needed. The unscoped `dsh-context-manager` is deprecated on npm in favour of the scoped package, which is the canonical release line (`latest` tracks the current version; npm forbids republishing a version, so fixes always ship under a new number). All sources install the same bundle — pick one, do not install twice.
 
-**中文说明：** 任选来源安装，**npm 作用域包是主渠道**（`@xian-yu-zhao/dsh-context-manager`，`latest` 即表格里的 `1.9.0`），GitHub / tgz / 本地目录是同一份代码的备用来源。从 `dsh-message-manager`（1.5.0）或无作用域的 `dsh-context-manager`（≤1.7.4）迁移：先 remove 旧包再 install 作用域包。bundle id 仍是 `include:context-manager`、日志格式未变，旧墓碑与排队记录照常识别，无需清理日志。无作用域包已在 npm 标记 deprecated，以作用域包为准；同一插件 id 只装一份。
+**中文说明：** 任选来源安装，**npm 作用域包是主渠道**（`@xian-yu-zhao/dsh-context-manager`，`latest` 即表格里的 `1.10.0`），GitHub / tgz / 本地目录是同一份代码的备用来源。从 `dsh-message-manager`（1.5.0）或无作用域的 `dsh-context-manager`（≤1.7.4）迁移：先 remove 旧包再 install 作用域包。bundle id 仍是 `include:context-manager`、日志格式未变，旧墓碑与排队记录照常识别，无需清理日志。无作用域包已在 npm 标记 deprecated，以作用域包为准；同一插件 id 只装一份。
 
 ## Requirements
 
@@ -56,9 +56,9 @@ The bundle id stays `include:context-manager` and the session log format is unch
 | **Recall by seq（按 seq 召回）** | Tombstones carry a short `{ seq, role, preview }` pointer; raw events stay in the log, readable via session-query tools. |
 | **Local compaction（局部压缩）** | `/ctxmgr compact <start> <end>` sends only the user selection to the official engine. |
 | **No-message-rewrite（不改原文）** | Only empty developer messages are appended as surface replacements; the original log is never rewritten. |
-| **Transcript sync（转录同步）** | Since 1.9.0 the chat transcript follows the surface too: deleted rows and tombstones disappear, restores bring them back. On by default; `syncTranscript: false` returns to the 1.8.x transcript. |
+| **Transcript sync（转录同步）** | Since 1.9.0 the chat transcript follows the surface: deleted rows and tombstones disappear, restores bring them back. Since 1.10.0 a deletion also surfaces a **two-phase recall card（两相召回卡）** — an immediate 「已排队」 card while the tombstone waits for the next turn, then 「已移出上下文 · N 条 · ↩恢复」 with a one-click restore. On by default; `syncTranscript: false` returns to the 1.8.x transcript. |
 
-**中文说明：** 核心是**可逆性 + 原日志只增不改 + 按 seq 审计**——不重写消息，只追加空 developer 消息做表面替换，每次操作留台账可追溯撤回。1.9.0 起聊天转录也跟随模型表面（默认开，可整体关闭）。
+**中文说明：** 核心是**可逆性 + 原日志只增不改 + 按 seq 审计**——不重写消息，只追加空 developer 消息做表面替换，每次操作留台账可追溯撤回。1.9.0 起聊天转录也跟随模型表面（默认开，可整体关闭）；1.10.0 起删除当场就在转录里出「已排队」待生效卡，下一回合墓碑落地后同一位置变成「已移出上下文 · N 条 · ↩恢复」卡，可一键恢复。
 
 ## Use cases
 
@@ -90,11 +90,11 @@ The model may call `context_manager`; `action` ∈ `list` / `list-turns` / `dele
 
 Tool parameters: `seqs` (message / turn / record seq per action), `start` / `end` (`compact`, surface positions), `targetTokens`, `minCandidateTokens` (default `100`), `protectRecent` (default `3`), `dryRun` (`clean`: preview only — deletes nothing and writes no ledger entry), `batchId` (prefix match for `undo-batch`). The `clean` flags `--dry-run` (aliases `-d` / `dryrun` / `预览`), `--min <n>` and `--protect <n>` map to `dryRun`, `minCandidateTokens` and `protectRecent`.
 
-**Dialog**: title-bar list icon → **Context manager**. Sections: budget + token clean (top, with a **预览 / Preview** button that runs the same dry run and keeps your selection), turns (per-turn delete), current messages (collapsed by default; filter by role affects display only, user rows are **protected**), deleted (restore per record, batch id shown, falls back to recall pointer). The confirm bar reports total messages removed and estimated tokens freed. Deletion affects **later model requests** only.
+**Dialog**: title-bar list icon → **Context manager**. Sections: budget + token clean (top, with a **预览 / Preview** button that runs the same dry run and keeps your selection), turns (per-turn delete), current messages (collapsed by default; filter by role affects display only, user rows are **protected**), pending (read-only 「待生效（下一回合）」 rows with disabled checkboxes — a deletion queued while the session is idle), deleted (restore per record, batch id shown, falls back to recall pointer). The confirm bar reports total messages removed and estimated tokens freed. Deletion affects **later model requests** only.
 
 ## Transcript sync
 
-Up to 1.8.x a deletion moved a message out of the **model context** while the chat transcript kept showing it — and the tombstone itself rendered as one empty context row. Since 1.9.0 the Host transcript follows the surface: deleted rows, tombstones and the duplicate left by an in-place restore are hidden, and a restore brings the row back where it belongs.
+Up to 1.8.x a deletion moved a message out of the **model context** while the chat transcript kept showing it — and the tombstone itself rendered as one empty context row. Since 1.9.0 the Host transcript follows the surface: deleted rows, tombstones and the duplicate left by an in-place restore are hidden, and a restore brings the row back where it belongs. Since 1.10.0 the transcript also carries a **two-phase recall card（两相召回卡）**, so an idle delete is visible immediately instead of only after the next turn.
 
 | Situation | Transcript |
 |-----------|------------|
@@ -114,9 +114,22 @@ The switch lives in the plugin patch config and is **on by default**:
 
 Reload the Host entry after editing (`plugin_manager set_plugin` disable → enable): the client reads the new value from the session log on its next transcript update, no page refresh needed. Only a boolean `false` disables it — a missing or invalid value keeps the default on.
 
-Nothing about deletion changes: the raw session log, the model surface, tombstones, the durable queue, the ledger and `compact` are untouched, and with the switch off the chat transcript behaves exactly as in 1.8.x. Known leftovers: a failed turn may keep an empty process row (`llm/retry` carries no message UUID), hiding is row-level rather than step-level, a session switch can briefly apply the previous hidden set, and a forked child restores its rows once you switch to it. Mechanism, decisions and DSH source evidence: [docs/transcript-sync.md](docs/transcript-sync.md).
+### Two-phase recall cards
 
-**中文说明：** 1.9.0 起聊天转录跟随模型表面：被删除的行、墓碑空行与「原位恢复后重复的副本」都隐藏，恢复后按语义重现（用户/上下文原位、助手末尾副本、工具组一条）。局部清理整轮时助手行有意保留可见——硬藏它会把这轮折叠成「工作了 X 秒」空壳。开关 `syncTranscript` 在插件 patch 配置里，默认开，只有显式 `false` 才关闭；改完重载宿主 entry 即可，客户端无需刷新页面。原始日志、模型表面、队列与台账完全不受影响。
+Since 1.10.0 a single card type renders both phases, anchored at the seq of the record itself:
+
+| Phase | Data source | When it appears | Card |
+|-------|-------------|-----------------|------|
+| `pending`（待生效） | unacked `plugin:context-manager/pending` (legacy `plugin:message-manager/pending` too) | immediately, even while the session is idle | 「已排队 · N 条 · 下一次请求生效」, read-only |
+| `deleted`（已移出） | the tombstone still on the surface, not restored by a copy | once the tombstone lands (idle delete = next turn) | 「已移出上下文 · N 条 · ↩恢复」, one-click |
+
+The dialog gains a **待生效（下一回合）** section above the deleted list, fed by the same fold: rows are read-only with disabled checkboxes and offer no restore until the tombstone exists. Queue replies (`delete` / `deleteturn` / `restore`) now explain the mechanism instead of promising instant results: DSH requires the record to be written inside a turn step, the session has no safe open step, so the write lands at the next turn — the pending card and the modal section are already visible, and the record becomes restorable once written. The restore button runs the official `/ctxmgr restore <tombstoneSeq>` path; on success it shows 「已排队」 and disables itself rather than optimistically vanishing (a failure shows the Host message in place).
+
+Two side effects worth knowing: the card is emitted with `groupTree: 'turn'` / `visibility: 'visible'`, so it is neither folded into a `process` group nor collapsed with the turn — at an in-place spot it splits the surrounding process group in two (the holes are there anyway), and it still shows while an assistant turn is gated as a whole. The renderer registers into the official keyed slot `conversation.chat.node` under the namespaced key `context-manager-recall`; an unregistered kind falls back to the generic `JsonBlock` instead of disappearing, and a duplicate key is overwrite semantics, hence the prefix.
+
+Nothing about deletion changes: the raw session log, the model surface, tombstones, the durable queue, the ledger and `compact` are untouched, and with the switch off the chat transcript behaves exactly as in 1.8.x. Known leftovers: a failed turn may keep an empty process row (`llm/retry` carries no message UUID), hiding is row-level rather than step-level, a session switch can briefly apply the previous hidden set, and a forked child restores its rows once you switch to it. Cards follow the same switch — `syncTranscript: false` means no cards and no hidden rows; a pending card is rendered once per batch (only the first queued record), so a multi-target queue still reads as one card; while idle it is an unresolved root at the tail (`location` unresolved), mid-turn it joins the current turn, and it is never put in an `input` group; the keyed slot accepting a plugin-namespaced kind is verified live per session — if a build ever rejects it, the node degrades to a generic `JsonBlock`, never a silent drop. Mechanism, decisions and DSH source evidence: [docs/transcript-sync.md](docs/transcript-sync.md).
+
+**中文说明：** 1.9.0 起聊天转录跟随模型表面：被删除的行、墓碑空行与「原位恢复后重复的副本」都隐藏，恢复后按语义重现（用户/上下文原位、助手末尾副本、工具组一条）。局部清理整轮时助手行有意保留可见——硬藏它会把这轮折叠成「工作了 X 秒」空壳。1.10.0 起删除当场出「已排队 · N 条 · 下一次请求生效」待生效卡（弹窗同步出现「待生效（下一回合）」区），墓碑落地后同一位置变成「已移出上下文 · N 条 · ↩恢复」卡，一键恢复走官方 `/ctxmgr restore`，成功后卡显示「已排队」并禁用、不乐观隐藏；排队返回文案会说明「记录须写在回合步骤内，故下一回合写入」。卡节点用 `groupTree: 'turn'`，不会被折进 process 组、也不会随整轮折叠消失，但会把所在 process 组一分为二（原位本就有空洞）；渲染器注册在 keyed slot `conversation.chat.node` 的命名空间化 key `context-manager-recall` 上，未知 kind 兜底为 `JsonBlock` 而非静默消失。开关 `syncTranscript` 在插件 patch 配置里，默认开，只有显式 `false` 才关闭（关掉则无卡也无隐藏）；改完重载宿主 entry 即可，客户端无需刷新页面。原始日志、模型表面、队列与台账完全不受影响。
 
 ## Boundaries & limitations
 
@@ -129,20 +142,21 @@ Nothing about deletion changes: the raw session log, the model surface, tombston
 
 Same-name plugins are not us — the canonical package is `@xian-yu-zhao/dsh-context-manager` ([xian-yu-zhao/dsh-context-manager](https://github.com/xian-yu-zhao/dsh-context-manager)); `@sulytwelve/dsh-context-manager` is a different plugin. **A scalpel, not a compressor and not a memory store.**
 
-Two limits worth knowing up front: deletion is **not erasure** — the raw session log and chat history file keep everything, only the model context and (since 1.9.0) the rendered chat transcript are trimmed, and only for rows this plugin deleted — and restoring an assistant message appends a copy at the end rather than back in place. Full list below.
+Three limits worth knowing up front: deletion is **not erasure** — the raw session log and chat history file keep everything, only the model context and (since 1.9.0) the rendered chat transcript are trimmed, and only for rows this plugin deleted; restoring an assistant message appends a copy at the end rather than back in place; and the recall cards are part of transcript sync (`syncTranscript: false` means no cards either), so while it is on an in-place card splits the surrounding `process` group in two and a card keeps showing even where the turn itself was gated as a whole. Full list below.
 
 ## Deep mechanics
 
-Deletion is an append-only surface replacement; targets in earlier steps apply immediately, others queue to the next `agent/request`. All operations are idempotent (ack, never replayed twice) and survive restarts.
+Deletion is an append-only surface replacement; targets in earlier steps apply immediately, others queue to the next `agent/request`. Because DSH only accepts a tombstone or a restore record inside a turn step, an idle session always queues: the record is written at the start of the next turn, while the transcript pending card and the dialog's 待生效 section make the queue visible right away. All operations are idempotent (ack, never replayed twice) and survive restarts.
 
 Token figures — the `≈N tok` labels, the total, and the `clean` ranking — price ASCII text at 4 characters per token (the same density as DSH's `dsh-token-meter`) and CJK / full-width characters at about one token per character. Per-block `+4` and per-role `+4` overhead are unchanged, and empty content (a tombstone) prices at 0. When a token meter is injected the Host prefers `ctx.tokenMeter.measure()` node pricing, with the local estimate as the fallback; all figures remain heuristic estimates.
 
-Recall pointers, audit-ledger fields, the local-compaction contract, token-estimate details, the restore capability boundary, and behavior limits are documented in [docs/DETAIL.md](docs/DETAIL.md) / [中文版](docs/DETAIL.zh.md). Transcript sync — match keys, assistant turn gating, tool `callId` release, the settings record channel and the DSH evidence line numbers — is documented in [docs/transcript-sync.md](docs/transcript-sync.md).
+Recall pointers, audit-ledger fields, the local-compaction contract, token-estimate details, the restore capability boundary, and behavior limits are documented in [docs/DETAIL.md](docs/DETAIL.md) / [中文版](docs/DETAIL.zh.md). Transcript sync — match keys, assistant turn gating, tool `callId` release, the settings record channel, the two-phase recall cards and the DSH evidence line numbers — is documented in [docs/transcript-sync.md](docs/transcript-sync.md).
 
 **中文说明：** 删除是只追加的表面替换；更早步骤立即生效，其余排队到下一个 `agent/request`，ack 保证不重放。token 估算：ASCII 按 4 字符 ≈ 1 token（与 `dsh-token-meter` 一致），中日韩/全角字符约 1 字符 1 token，有 token-meter 时优先其节点定价；台账按批次号聚合成一行。召回指针、台账字段、压缩契约、token 估算、恢复能力边界与行为限制详见 DETAIL 文档；转录同步的匹配键、整轮门控、callId 释放与 settings 记录通道详见 `docs/transcript-sync.md`。
 
 ## Changelog
 
+- `1.10.0` — **Two-phase recall cards**: a deletion no longer looks like a no-op until the next turn. The transcript gets an immediate 「已排队 · N 条 · 下一次请求生效」 pending card (data source: unacked `plugin:context-manager/pending`), which becomes 「已移出上下文 · N 条 · ↩恢复」 once the tombstone lands, with a one-click restore through the official `/ctxmgr restore` path that shows 「已排队」 instead of optimistically hiding. One Definition + card map handles both phases (a second Definition claiming the same tombstone throws in the assembler), cards are re-registered with the hide set (the card signature joins the Definition signature, so a restored copy cannot leave a stale restorable card), and two shared region helpers (`surfacedRecallCards` / `pendingRecallCards`, byte-for-byte mirrored in `client.js` behind the drift guard, plus a drift guard) fold the cards from raw events. The dialog gains a read-only **待生效（下一回合）** section fed by the same fold. Queue replies for `delete` / `deleteturn` / `restore` now state the mechanism (DSH requires the record inside a turn step, so it lands next turn; the pending card and the section are visible now). Cards use `groupTree: 'turn'` (not folded into a `process` group; an in-place card splits the surrounding group in two) and register into the keyed slot `conversation.chat.node` under the namespaced key `context-manager-recall` (unknown kind → `JsonBlock` fallback). New `test/client.test.mjs` vm smoke test. No dependency, bundle-id or session-log change.
 - `1.9.0` — **Transcript sync**: the chat transcript now follows the model surface — deleted rows, tombstones (the old empty context row) and in-place-restore duplicates are hidden, and restores bring them back where they belong. On by default; `syncTranscript: false` in the patch config returns to the `1.8.1` transcript. Assistant rows are hidden only when a whole turn is gone (claiming one alone folds the turn into an empty "worked for Xs" row); tool groups are hidden by `callId` and released again on restore, so exactly one row returns. The switch reaches the client as an append-only `plugin:context-manager/settings` record (idempotent, one per value, legacy `plugin:message-manager/settings` still read). Shared logic lives in a `core.js` region mirrored byte-for-byte into `client.js` behind a drift guard; fixed stale test import paths and added the README/CHANGELOG version guard alignment. No dependency, bundle-id or session-log change.
 - `1.8.1` — Fix: the published `1.8.0` tarball still registered the client half as `dsh-context-manager`; the DSH web client keys client bundles by the full package name, so the title-bar entry would not appear. `1.8.1` registers the scoped name. `1.8.0` stays on npm but is deprecated — install `1.8.1`. Tooling: two new guards check that the README `Version` line and a `## <version>` CHANGELOG section match `package.json` (76 tests). No other change.
 - `1.8.0` — Package renamed to the scoped `@xian-yu-zhao/dsh-context-manager` (published with `access: public`); the unscoped `dsh-context-manager` is deprecated in favour of it. Install target change only: bundle id `include:context-manager` and the session log format are untouched, so upgrading is remove + install, not a data migration. Docs: install targets, boundaries and maintainer notes follow the scope; the plugin-detail copy (zh/en) matches the CJK-aware estimate; a consistency test now pins the bundle patch name and the client module-loader id to the `package.json` name. No runtime change. *The npm tarball of 1.8.0 shipped with the unscoped client id — see 1.8.1.*

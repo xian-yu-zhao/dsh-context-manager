@@ -1,6 +1,6 @@
 # 转录同步（Transcript sync）设计说明
 
-> 适用版本：`@xian-yu-zhao/dsh-context-manager` 1.9.0
+> 适用版本：`@xian-yu-zhao/dsh-context-manager` 1.10.0
 > 证据行号来自 DSH 0.2.2-rc.5 的 asar 源码（`@deepseek-ai/*`），只读引用；改版后若行号漂移，以函数/类型名为准。
 
 ## 1. 要解决的问题
@@ -12,7 +12,7 @@
 
 1.9.0 新增**转录同步**：把「已被删除 / 已被遮蔽」的行从聊天转录里一并隐藏，恢复后按语义重现。默认开启，可通过 patch 配置关掉回到 1.8.x 现状。
 
-**边界：只改客户端渲染。** 会话日志、模型 surface、墓碑、持久队列、ack、台账、`compact` 语义全部不受影响——隐藏只是不显示，不改数据。
+**边界：只改客户端渲染。** 会话日志、模型 surface、墓碑、持久队列、ack、台账、`compact` 语义全部不受影响——隐藏只是不显示，不改数据。1.10.0 在同一 Definition 上补了**两相召回卡**（待生效卡 + 已移出卡，见第 8 节），同样只影响渲染，队列 / ack / 墓碑语义一行未改。
 
 ## 2. 为什么必须走 `exclusive` Definition
 
@@ -29,7 +29,7 @@
 - `ids`：消息 UUID。位置——`user/message` → `data.id`；`developer/message`、`assistant/message`、`tool/result`、`system/message` → `data.message.id`（均为 `randomUUID`）。
 - `callIds`：工具调用 id。`tool/call` → `data.callId`（全局唯一）；`tool/result` → `data.message.source.callId ?? data.message.toolCallId`；`tool/ptc-dispatch-start` / `tool/ptc-dispatch` → `data.rootCallId`。
 
-`match` 只做集合查表，O(1)、零分配、绝不 throw；命中返回 `{ id: 该 UUID 或 callId, role: 'start', exclusive: true }`，kind 固定 `context-manager-transcript-hide`，target `chat`；`start` / `update` 返回平凡 state，`buildViewNode: () => null`。
+`match` 只做集合查表，O(1)、零分配、绝不 throw；命中返回 `{ id: 该 UUID 或 callId, role: 'start', exclusive: true }`，kind 固定 `context-manager-transcript-hide`，target `chat`；`start` / `update` 返回平凡 state。`buildViewNode` 在 1.9.0 恒为 `null`（只隐藏）；1.10.0 起它先查卡表：命中待生效卡 / 墓碑卡就返回卡节点，否则 `null`——即同一 claim 既能「隐藏」也能「渲染成召回卡」，详见第 8 节。
 
 ## 4. 隐藏规则（lead 拍板的 P1「镜像模型 surface」）
 
@@ -80,14 +80,108 @@ finalCallIds = { callId | ∃ T ∈ tombstoneSeqs，T 未被 assistant 恢复
 
 **detached 墓碑**：墓碑已不在 surface 但**无恢复证据**（被 compaction 等外层 `replace` 吞掉）时删除仍然生效，其遮蔽目标继续隐藏；只有被原位恢复 / assistant 恢复的墓碑才释放。缺 `sourceEventSeqs` 的墓碑只自隐（`degradedTombstoneSeqs`），不猜。
 
-## 8. 只监视活动会话
+## 8. 两相召回卡（1.10.0）
+
+### 8.1 为什么要两相
+
+删除**空闲**会话时只写 `plugin:context-manager/pending`，墓碑要等下一回合 `agent/request` 重放才落地（第 1 节、DETAIL 的「表面替换与生效时机」）。在那之前界面上没有任何痕迹：用户删完看不见「可恢复」，就以为没删掉。
+
+1.10.0 让**队列期**也有可见事实：待生效卡即时出现，墓碑落地后由已移出卡接棒。同一节点两种相位（`phase`），避免「队列一套真相、墓碑一套真相」。
+
+### 8.2 数据源与出现时机
+
+| 相 | 数据源 | 出现时机 | 文案 | 操作 |
+|---|---|---|---|---|
+| `pending`（待生效） | 未被 ack 的 `plugin:context-manager/pending`（含 legacy `plugin:message-manager/pending`） | **即时**，会话空闲也立刻出现 | 「已排队 · N 条 · 下一次请求生效」 | 只读，无恢复按钮 |
+| `deleted`（已移出） | 仍在 `foldSurface.nodes` 的 `developer/message` 墓碑（`isTombstone`）且未被 assistant 副本恢复 | 墓碑落地后（空闲删除 = 下一回合） | 「已移出上下文 · N 条 · ↩恢复」 | 一键恢复（走 `/ctxmgr restore`，诚实排队） |
+
+- ack 与宿主重放同口径：`plugin:context-manager/ack` 的 `data.pendingSeq` 删掉对应 pending 项。
+- **离表墓碑不出卡**：原位恢复、compaction 吞并、链式删除（tomb→tomb2）后墓碑已不在 `nodes` 里，`surfacedRecallCards` 天然不产出。已被 assistant 副本恢复的墓碑同样跳过（`parseRestoredTombstoneId`）。
+- 同 `batchId` 同 `op` 的连续 pending 折叠成一个组，**只有组首进卡表** ⇒ 一个批次一张卡，不刷屏。没有 `batchId` 的记录不折叠（否则先后两次无关操作会被并成一张卡）。
+- `op='restore'` 的 pending **不单独出卡**：命中墓碑时回填该墓碑卡的 `pendingRestore: true`，按钮显示「↩已排队」并禁用（墓碑 seq 已存在，可以精确对应）。
+- 畸形记录（缺 `targetSeq`、`op` 非法）不抛、不产卡；两个 helper 都是零依赖纯函数，吃裸数组或 `{type:'event',event}` 包装，丢 transient。
+- 卡表由 window 的原始事件 fold 得出（与隐藏集同一个 window 订阅），因此重放/恢复/切换会话后会自然重算。
+
+### 8.3 节点形状（8 个字段都要对）
+
+| 字段 | 取值 | 理由 |
+|---|---|---|
+| `key` | `context.key` | assembler 校验视图节点 key 必须与 context key 一致，否则抛 `returned unstable key` |
+| `kind` | `context-manager-recall` | `ChatNodeSeat` 用 `node.kind` 找 keyed slot 渲染器 |
+| `target` | `'chat'` | 同上校验 |
+| `id` | `tomb:<seq>` / `pending:<recordSeq>` | 与既有隐藏 key（UUID / callId）分离，防 Context 撞 key |
+| `anchorSeq` | 记录自身 seq（pending 用 `recordSeq`，deleted 用墓碑 `seq`） | 卡出现在「动刀处」；用被删首行 seq 会把组边界拉偏 |
+| `location` | `context.start.location ?? context.matches[0]?.location ?? { kind:'unresolved' }` | 空闲时是独立根、回合中归当前 turn |
+| `visibility` | `'visible'` | `hidden` 会被 chat-snapshot-builder 过滤掉 |
+| `groupTree` | `'turn'` | 不折进 process 组、不随整轮折叠消失 |
+| `data` | 卡对象（见 8.4） | 组件的唯一输入 |
+
+```js
+// pending（cards 以组首 recordSeq 为键）
+{ phase:'pending', op:'delete'|'clean'|'restore'|'delete-turn', recordSeq, targetSeqs:[...], count, batchId? }
+// deleted（cards 以墓碑 seq 为键，surface 顺序）
+{ phase:'deleted', tombstoneSeq, count, restorable, pendingRestore, reason?:'appended'|'tool'|'missing'|'group', batchId? }
+```
+
+`count` 与弹窗 `deleted[].count` 同口径（墓碑 `sourceEventSeqs.length`）；`restorable` / `reason` 与 `deletedFromSurface` 分类一致，但**卡级粗判只用 region 原语**（`callIdOf` / `messageIdOf` 等），不把 `deletedFromSurface` 拖进 region——它的依赖在 `client.js` 是非 region 函数，拖进去会 const 重声明、`new vm.Script(client)` 直接红。
+
+### 8.4 渲染器注册契约（官方 keyed slot）
+
+```js
+const RECALL_NODE_KIND = 'context-manager-recall'   // 命名空间化，防别的插件同名 key 覆盖
+ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
+  { name:'conversation.chat.node', key:RECALL_NODE_KIND, locale:NS,
+    inject:(sessionId)=>({ recall:{ restore:(tombstoneSeq)=>manager.executeCommand(sessionId, '/ctxmgr restore '+tombstoneSeq) } }) },
+  RecallCardNodeView))
+```
+
+- 注册放父 `apply` 里，用 `ctx.slots.inject` 自管生命周期（不套 effect）。
+- **恢复唯一官方执行面**是 `manager.executeCommand` → `remote.commands.execute(sessionId, line, [], signal)`，结果 `result.kind/text`；渲染器禁止自拼命令、直调 `session.append` 或绕 `remote.commands`。
+- 组件 `RecallCardNodeView`：props `{ node, t, recall }`，`data = node.data`，状态 `idle|busy|queued|error`。`phase='deleted'` 出「已移出上下文 · {count} 条」+ 恢复按钮，`disabled = restorable !== true || pendingRestore || busy`；`phase='pending'` 只读。样式走组件内 `<style>`（卸载即移除），类前缀 `dshmm-recall*`，只用 `--dsw-alias-*` token。
+- locale 新增 `recallTitle` / `recallPending` / `recallQueued` / `recallRestore` / `recallUnrestorable`（zh + en）。
+
+### 8.5 cards 进签名（防僵尸卡）
+
+```js
+// signatureOf: 空隐藏集 + 空卡集才返回 ''
+if (hiddenIds.size === 0 && hiddenCallIds.size === 0 && cardSignature === '') return ''
+return `${[...hiddenIds].sort().join('\0')}|${[...hiddenCallIds].sort().join('\0')}|${cardSignature}`
+
+// cardSignature: 按 seq 升序，只拼必要字段，不塞 preview 长文本
+`${phase}:${seq}:${count}:${restorable?1:0}:${pendingRestore?1:0}`
+```
+
+理由：assistant 恢复只 append 一条 `restored-assistant-<seq>-…` 副本，`ids` / `callIds` 完全不变——cards 不进签名就会留下一张 `restorable: true` 的僵尸卡。原位恢复把墓碑换离表面 ⇒ `surfacedRecallCards` 不再产出 ⇒ cards 变 ⇒ 重注册 ⇒ `buildViewNode` 返回 `null` ⇒ 卡消失。性能：卡集合变化会触发全窗口重放，量级与 ids 变化相同。
+
+### 8.6 恢复排队语义
+
+- 点恢复 → `remote.commands.execute` 立刻返回宿主排队文案（1.10.0 起该文案解释机制）；成功 ⇒ 卡显示「已排队 · 下一次请求生效」并禁用，**不乐观隐藏**，真正消失发生在下一回合重放后。
+- 失败 ⇒ 就地显示宿主 `result.text`（例如墓碑已恢复、无可恢复记录），卡保持可点。
+- 恢复语义不变：user / developer 原位恢复，assistant 末尾副本，工具组整组重放。
+
+### 8.7 与隐藏规则的关系
+
+待生效期间原始行仍在 surface 上 ⇒ 照常可见，只多一张卡，隐藏集不受影响。墓碑落地时，隐藏规则照旧把原始行藏掉；而墓碑自己的 claim 结果不再是无条件 `null`，而是「卡表命中 → 出卡，未命中 → `null`」。这就是 cards 必须和 ids 同住一个 Definition 的原因：**墓碑节点的渲染结果由卡表决定**。
+
+### 8.8 风险与 F5 重点观察
+
+1. **keyed slot 对未知 kind 的运行时接受度未实测**：若注册被拒，节点兜底为通用 `JsonBlock`（非静默消失）。首次打开会话即看 `data-chat-flow-kind`。
+2. **keyed 重复 key 是覆盖语义**：别的插件用同名 key 会顶掉我们 ⇒ key 命名空间化并在 README 写明。
+3. **节点形状漂移**：引擎只校验 `key` / `target`，漏 `anchorSeq` / `location` / `visibility` 会静默错位 ⇒ `test/client.test.mjs` 用 vm 断言 8 个字段。
+4. **`groupTree: 'turn'` 会把所在 process 组一分为二**：原位本来就有 N 条空洞，可接受，文档说明。
+5. **待生效卡 location**：空闲时 unresolved（独立根尾部），回合中归当前 turn；**勿设** `groupTree: 'input'`（会触发 `hasInterleavedInput` 强制展开）。
+6. **assistant 整轮门控下卡仍显示**：期望行为——提示「这里删过」，即使该轮 assistant 行因门控保留可见。
+7. **恢复排队**：成功即禁用 + 徽标，勿乐观隐藏；错误读宿主 `result.text`。
+8. **性能**：卡集合变化触发全窗口重放，与 ids 变化同量级；`cardSignature` 只拼必要字段。
+
+## 9. 只监视活动会话
 
 主视图一次只渲染一个会话，所以隐藏集只由**活动会话**（`ctx.uiSession.adapter.current`，HostObservable，`getSnapshot().key` 为 SessionId 或 undefined；`dsh-client-ui-session/src/client/index.ts:320-324,460-475,605-616`）的 window fold 得出。`sessions.binding(id)` 不延长生命周期（`contract/sessions.ts:163-168`），会话增删/切换靠 `sessions.list` 快照变化重解析。
 
 - 切换会话：重新 fold 新活动会话 + 重注册 Definition。fork 子会话切过去时它的 fold 里没有墓碑 ⇒ 隐藏集空 ⇒ 行自然重现——**不需要** R2 提议的「多会话保守规则」（那会让父会话的删除被子会话在场阻塞）。
 - 残余：切换瞬间旧隐藏集可能短暂作用于新会话窗口，re-fold + rebuild 后纠正；多视图同屏（当前产品没有）需未来重审。
 
-## 9. 开关：`syncTranscript` + settings 记录通道
+## 10. 开关：`syncTranscript` + settings 记录通道
 
 零依赖插件没有官方「宿主 config → 客户端」通道：remote 命名空间 codegen 硬编码、Settings 需要 Config schema、`dsh.client` 清单没有 config 字段。因此开关值走**会话日志 plugin 记录**：
 
@@ -98,22 +192,23 @@ finalCallIds = { callId | ∃ T ∈ tombstoneSeqs，T 未被 assistant 恢复
 - 隐藏 helper `hiddenTranscriptEntries(input, options)` **完全不感知开关**（开关只决定是否 register）。改 patch 需宿主 entry 重载（`set_plugin` 禁用→启用）后重新打戳，客户端经同一 window 订阅在下次 append 时感知，无需刷新页面。
 - 墓碑 / surfaceOp / 模型上下文 / 台账 / compact / 队列 / ack 语义完全不受开关影响。
 
-## 10. 代码落点与漂移守卫
+## 11. 代码落点与漂移守卫
 
 - 共享 region `// #region shared:hidden-transcript`：`core.js` 定稿并统一 `export`；`client.js` 逐字节内联同一 region（经典 script，region 内不能出现 `export`；客户端 bundle 只解析模块表，**不能** `import` / `require` core.js——`dsh-client-modules/src/client/system.ts:15-19,327-349`、`manifest.ts:383`）。
 - `test/shared.test.mjs` 用逐字节比较钉住两份 region 相等，并钉住每个共享函数恰好一份、`core.js` 导出表、`package.json` 的 `dsh.client.inject` 与 `client.js` 的 `apply` inject。
-- 宿主侧 `index.js` 只做两件事：import `isTombstone`（不再本地手写 duplicates）+ 写 settings 记录。墓碑、队列、ack、restore、compact、台账、`deleteMessages` / `deleteTurns` 逻辑一行未动。
+- 宿主侧 `index.js` 只做三件事：import `isTombstone`（不再本地手写 duplicates）+ 写 settings 记录 + 排队返回文案补机制说明（只改 `text` 字符串）。墓碑、队列、ack、restore、compact、台账、`deleteMessages` / `deleteTurns` / `restoreMessages` 逻辑一行未动。
 
-## 11. 残余限制（如实写在 README 里）
+## 12. 残余限制（如实写在 README 里）
 
 - 失败的整轮（`llm/retry` 无消息 UUID，`match` 也没有 sessionId，按轮号认领会跨会话误伤）不认领，可能留一个空壳进程行；
 - 隐藏是**行级**的：工具组的 callId 覆盖整行，不覆盖 step 粒度；
-- 切换会话瞬间旧隐藏集短暂作用；
-- fork 子会话要「切过去」才按自己的 fold 恢复；
+- 切换会话瞬间旧隐藏集短暂作用（卡片同理，重 fold 后纠正）；
+- fork 子会话要「切过去」才按自己的 fold 恢复（卡片也只在活动会话的 window 里出现）；
 - 不认领 `live-chunk`：插件队列闸门禁止删除正在流式的 step（`touchesOpenStep` → 排队到下次请求），墓碑落地时目标 step 早已结算、transient 已回收，闪现窗口实际不存在；
-- 其它插件若也 claim 同一 target 会撞车：注册 try/catch 降级为「不隐藏 + warn」，不冒泡主插件（本机 profile 13 个插件目前零 `exclusive` 使用）。
+- 其它插件若也 claim 同一 target 会撞车：注册 try/catch 降级为「不隐藏 + warn」，不冒泡主插件（本机 profile 13 个插件目前零 `exclusive` 使用）；
+- 卡片属于 Transcript sync：`syncTranscript: false` 时既不隐藏也不出卡；待生效卡一批次一张（同 batchId 折叠），空闲时 `location` 为 unresolved（独立根尾部）；keyed slot 若拒绝未知 kind 会兜底 `JsonBlock` 而非静默消失。
 
-## 12. 证据行号索引
+## 13. 证据行号索引
 
 | 结论 | 证据 |
 |------|------|
@@ -132,3 +227,12 @@ finalCallIds = { callId | ∃ T ∈ tombstoneSeqs，T 未被 assistant 恢复
 | `sessions.binding(id)` 不延长生命周期 | `contract/sessions.ts:163-168` |
 | window 元素形状 / 全量 history | `contract/events.ts:109-117,130-204`、`history.ts:174-189` |
 | fork 复制源前缀事件（UUID/callId 保留） | `dsh-session/src/index.ts:1483-1500` |
+| 视图节点只有 key/kind/id/target/data | `dsh-client-ui-conversation/contract/conversation.ts:140-146` |
+| Chat builder 需 anchorSeq/location/visibility/groupTree | `dsh-client-ui-chat/contract/chat-nodes.ts:9-21` |
+| assembler 校验 `key === context.key` 与 `target` | `assembler.ts:974-981` |
+| `visibility: hidden` 被过滤 | `chat-snapshot-builder.ts:522-535` |
+| `groupTree: 'turn'` 不进 process 组 / 不随整轮折叠 | `ChatNodeSeat.tsx:85-91`、`turn-process-presentation.ts:60-62`、`conversation-nodes/README.md:98,214` |
+| keyed slot 契约（name/key/locale/inject 收 sessionId） | `dsh-client-ui-chat/contract/slots.ts:443-455`、`:293-294` |
+| ChatNodeSeat 按 `node.kind` 找渲染器，未注册兜底 JsonBlock | `ChatNodeSeat.tsx:166-176` |
+| 宿主 keyed 渲染器注册样例 | `register-node-renderers.ts:41-55,64-69` |
+| 宿主 chatNode() 手拼节点样例 | `conversation-nodes/common.ts:52-74` |

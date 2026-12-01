@@ -431,6 +431,268 @@ function hiddenTranscriptEntries(input, options = {}) {
     uncertain,
   }
 }
+
+/** Durable queue record types this plugin reads, current and legacy kinds. */
+const RECALL_PENDING_TYPES = Object.freeze([
+  'plugin:context-manager/pending',
+  'plugin:message-manager/pending',
+])
+/** Acknowledgement record types; the legacy kind keeps old queues replayable. */
+const RECALL_ACK_TYPES = Object.freeze([
+  'plugin:context-manager/ack',
+  'plugin:message-manager/ack',
+])
+/** Queue operations a transcript card knows how to describe. */
+const RECALL_PENDING_OPS = Object.freeze(['delete', 'clean', 'restore', 'delete-turn'])
+
+/**
+ * Normalize one session window exactly like {@link hiddenTranscriptEntries}:
+ * bare events or { type: 'event', event } wrappers, transient rows dropped, and
+ * every row without a safe-integer seq discarded. Pure; the input is untouched.
+ */
+function recallCardEvents(input) {
+  const events = []
+  if (!Array.isArray(input)) return events
+  for (const raw of input) {
+    if (raw === null || typeof raw !== 'object') continue
+    const event = raw.type === 'transient' ? null : (raw.event ?? raw)
+    if (event === null || typeof event !== 'object') continue
+    if (!Number.isSafeInteger(event.seq)) continue
+    events.push(event)
+  }
+  return events
+}
+
+/**
+ * Unacknowledged durable queue entries of one window, in record order.
+ *
+ * The queue lives in the append-only log as plugin records, so it is readable
+ * from the transcript window itself. Malformed records (bad op, non-integer
+ * target) are skipped silently: anything the Host would refuse to replay must
+ * neither produce a card nor throw.
+ * @returns { recordSeq, op, targetSeq, batchId? } in ascending record order.
+ */
+function recallPendingEntries(events) {
+  const acked = new Set()
+  const seen = []
+  for (const event of events) {
+    if (typeof event.type !== 'string') continue
+    if (RECALL_ACK_TYPES.includes(event.type)) {
+      const pendingSeq = event.data?.pendingSeq
+      if (Number.isSafeInteger(pendingSeq)) acked.add(pendingSeq)
+      continue
+    }
+    if (!RECALL_PENDING_TYPES.includes(event.type)) continue
+    const op = event.data?.op
+    const targetSeq = event.data?.targetSeq
+    if (!RECALL_PENDING_OPS.includes(op)) continue
+    if (!Number.isSafeInteger(targetSeq)) continue
+    const batchId = event.data?.batchId
+    seen.push({
+      recordSeq: event.seq,
+      op,
+      targetSeq,
+      batchId: typeof batchId === 'string' && batchId.length > 0 ? batchId : undefined,
+    })
+  }
+  const pending = []
+  for (const entry of seen) {
+    if (!acked.has(entry.recordSeq)) pending.push(entry)
+  }
+  return pending.sort((a, b) => a.recordSeq - b.recordSeq)
+}
+
+/** Tool-call ids one assistant message requests; scanned locally (region-only). */
+function recallCallIdsOf(event) {
+  const content = event?.data?.message?.content
+  if (!Array.isArray(content)) return []
+  const ids = []
+  for (const block of content) {
+    if (block?.type === 'tool-call' && typeof block.id === 'string') ids.push(block.id)
+  }
+  return ids
+}
+
+/** Whether one message event carries a tool-addition/removal block (region-only). */
+function recallHasToolChange(event) {
+  const content = event?.data?.message?.content
+  return Array.isArray(content)
+    && content.some((block) => block?.type === 'tool-addition' || block?.type === 'tool-removal')
+}
+
+/**
+ * Coarse restore verdict for one tombstone, using region primitives only.
+ *
+ * The classification mirrors what the Host modal reports for the same record
+ * (single user/context rows restore in place, a lone text assistant and a
+ * complete assistant+results group restore at the tail, tool rows and gaps do
+ * not), reduced to the two fields a transcript card needs. It is deliberately a
+ * coarse reading: the Host stays the authority at click time.
+ * @param targets - the tombstone's sourceEventSeqs.
+ * @param bySeq - full-log index from {@link foldSurface}.
+ * @returns { restorable, reason? } — `reason` is named only when it explains a
+ *   refusal ('tool' | 'missing' | 'group') or an append restore ('appended').
+ */
+function tombstoneRestorableOf(targets, bySeq) {
+  const seqs = Array.isArray(targets) ? targets : []
+  const originals = []
+  let missing = 0
+  for (const seq of seqs) {
+    const original = Number.isSafeInteger(seq) ? bySeq.get(seq) : undefined
+    if (original === undefined) {
+      missing += 1
+      continue
+    }
+    originals.push(original)
+  }
+
+  if (seqs.length === 1) {
+    const original = originals[0]
+    if (original === undefined) return { restorable: true } // nothing left to refuse
+    if (original.type === 'user/message') return { restorable: true }
+    if (original.type === 'developer/message') {
+      return recallHasToolChange(original)
+        ? { restorable: false, reason: 'group' }
+        : { restorable: true }
+    }
+    if (original.type === 'assistant/message') {
+      if (recallCallIdsOf(original).length > 0) return { restorable: false, reason: 'group' }
+      const content = original.data?.message?.content
+      return Array.isArray(content) && content.length > 0
+        ? { restorable: true, reason: 'appended' }
+        : { restorable: false, reason: 'appended' }
+    }
+    if (original.type === 'tool/result') return { restorable: false, reason: 'tool' }
+    return { restorable: false, reason: 'group' }
+  }
+
+  const assistant = originals.find((original) => original.type === 'assistant/message')
+  const calls = assistant === undefined ? [] : recallCallIdsOf(assistant)
+  const results = originals.filter((original) => original.type === 'tool/result')
+  if (assistant !== undefined && calls.length > 0 && missing === 0
+    && results.length === seqs.length - 1) {
+    const callIds = new Set(calls)
+    const resultIds = new Set()
+    for (const result of results) resultIds.add(result.data?.message?.toolCallId)
+    const restorable = callIds.size === resultIds.size
+      && [...callIds].every((id) => resultIds.has(id))
+    return { restorable, reason: restorable ? 'appended' : 'group' }
+  }
+  return { restorable: false, reason: missing > 0 ? 'missing' : 'group' }
+}
+
+/**
+ * Cards for the deletion records that still own a surface slot.
+ *
+ * A tombstone is carded only while it sits in the folded surface: an in-place
+ * restore, a compaction swallow or a chained replacement all move it off the
+ * surface, and the deletion is then no longer addressable from the transcript.
+ * A tombstone already released by an assistant restore copy renders no card
+ * either — the copy re-materialised the content. A queued (unacknowledged)
+ * restore for that tombstone is folded in as `pendingRestore`, so the card can
+ * show its queued badge without a second data source.
+ * @param input - session window: bare events or {type:'event'|'transient',event}.
+ * @returns { bySeq, cards } — bySeq is the fold's seq index; cards maps
+ *   tombstone seq to { phase:'deleted', tombstoneSeq, count, restorable,
+ *   pendingRestore, reason?, batchId? } in surface order.
+ */
+function surfacedRecallCards(input) {
+  const events = recallCardEvents(input)
+  const folded = foldSurface(events)
+  const bySeq = folded.bySeq
+
+  // Restore copies name their tombstone in the message id; a copy anywhere in
+  // the window proves the content is back, whether or not it kept its slot.
+  const restoredByCopy = new Set()
+  for (const event of events) {
+    if (event.type !== 'assistant/message') continue
+    const restored = parseRestoredTombstoneId(event.data?.message?.id)
+    if (restored !== undefined) restoredByCopy.add(restored)
+  }
+  const queuedRestores = new Set()
+  for (const entry of recallPendingEntries(events)) {
+    if (entry.op === 'restore') queuedRestores.add(entry.targetSeq)
+  }
+
+  const cards = new Map()
+  for (const seq of folded.nodes) {
+    const event = bySeq.get(seq)
+    if (event === undefined || !isTombstone(event)) continue
+    if (restoredByCopy.has(seq)) continue
+    const targets = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
+    const verdict = tombstoneRestorableOf(targets, bySeq)
+    const card = {
+      phase: 'deleted',
+      tombstoneSeq: seq,
+      count: targets.length,
+      restorable: verdict.restorable,
+      pendingRestore: queuedRestores.has(seq),
+    }
+    if (verdict.reason !== undefined) card.reason = verdict.reason
+    const batchId = event.data?.message?.source?.batchId
+    if (typeof batchId === 'string' && batchId.length > 0) card.batchId = batchId
+    cards.set(seq, card)
+  }
+  return { bySeq, cards }
+}
+
+/**
+ * Cards for the durable queue: one card per queued user action.
+ *
+ * Queue records are plugin records, so they are readable the instant an
+ * operation is queued — long before its tombstone can be written. Consecutive
+ * entries sharing a batchId and an op fold into one card (one batch is one user
+ * action), and only the group head goes into `cards`, keyed by its record seq.
+ * @param input - session window: bare events or {type:'event'|'transient',event}.
+ * @returns { groups, cards, pendingRestoreByTomb } — groups keep the folded
+ *   record/target lists; cards maps head recordSeq to { phase:'pending', op,
+ *   recordSeq, targetSeqs, count, batchId? }; pendingRestoreByTomb maps every
+ *   queued restore target seq to true (pair it with the deleted cards).
+ */
+function pendingRecallCards(input) {
+  const events = recallCardEvents(input)
+  const pending = recallPendingEntries(events)
+
+  const groups = []
+  let open = null
+  for (const entry of pending) {
+    // A record without a batchId is its own action: folding by op alone would
+    // merge unrelated user actions queued back to back.
+    const foldable = entry.batchId !== undefined
+    if (foldable && open !== null && open.batchId === entry.batchId && open.op === entry.op) {
+      open.recordSeqs.push(entry.recordSeq)
+      open.targetSeqs.push(entry.targetSeq)
+      continue
+    }
+    open = {
+      op: entry.op,
+      recordSeq: entry.recordSeq,
+      recordSeqs: [entry.recordSeq],
+      targetSeqs: [entry.targetSeq],
+      batchId: entry.batchId,
+    }
+    groups.push(open)
+  }
+
+  const cards = new Map()
+  for (const group of groups) {
+    const card = {
+      phase: 'pending',
+      op: group.op,
+      recordSeq: group.recordSeq,
+      targetSeqs: [...group.targetSeqs],
+      count: group.targetSeqs.length,
+    }
+    if (group.batchId !== undefined) card.batchId = group.batchId
+    cards.set(group.recordSeq, card)
+  }
+
+  const pendingRestoreByTomb = new Map()
+  for (const entry of pending) {
+    if (entry.op === 'restore') pendingRestoreByTomb.set(entry.targetSeq, true)
+  }
+  return { groups, cards, pendingRestoreByTomb }
+}
 // #endregion shared:hidden-transcript
 
 export {
@@ -442,7 +704,9 @@ export {
   LEGACY_TOMBSTONE_KINDS,
   messageIdOf,
   parseRestoredTombstoneId,
+  pendingRecallCards,
   SURFACE_TYPES,
+  surfacedRecallCards,
   TOMBSTONE_KIND,
 }
 

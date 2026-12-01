@@ -64,6 +64,13 @@ test('shared region: every shared function is declared exactly once per half', (
     'messageIdOf',
     'callIdOf',
     'hiddenTranscriptEntries',
+    'recallCardEvents',
+    'recallPendingEntries',
+    'recallCallIdsOf',
+    'recallHasToolChange',
+    'tombstoneRestorableOf',
+    'surfacedRecallCards',
+    'pendingRecallCards',
   ]
   for (const [file, source] of [['core.js', core], ['client.js', client]]) {
     for (const name of names) {
@@ -80,11 +87,23 @@ test('shared region: every shared function is declared exactly once per half', (
 test('shared region: every shared function lives inside the region', () => {
   const region = regionOf(core)
   assert.ok(region !== undefined)
-  for (const name of ['foldSurface', 'isTombstone', 'isTombstoneKind', 'parseRestoredTombstoneId', 'messageIdOf', 'callIdOf', 'hiddenTranscriptEntries']) {
+  for (const name of ['foldSurface', 'isTombstone', 'isTombstoneKind', 'parseRestoredTombstoneId', 'messageIdOf', 'callIdOf', 'hiddenTranscriptEntries',
+    'recallCardEvents', 'recallPendingEntries', 'recallCallIdsOf', 'recallHasToolChange', 'tombstoneRestorableOf',
+    'surfacedRecallCards', 'pendingRecallCards']) {
     assert.ok(region.includes(`function ${name}(`), `${name} must live inside the shared region`)
   }
   assert.ok(region.includes("const TOMBSTONE_KIND = 'context-manager'"), 'TOMBSTONE_KIND must live inside the region')
   assert.ok(region.includes('const SURFACE_TYPES ='), 'SURFACE_TYPES must live inside the region')
+})
+
+test('shared region: the card helpers carry no DOM access', () => {
+  // The classic-script copy runs inside the Chat renderer; a document or
+  // MutationObserver reference would be a component-external write (forbidden)
+  // and would also break the pure-function contract both halves share.
+  const region = regionOf(core)
+  assert.ok(region !== undefined)
+  assert.ok(!/\bdocument\b/.test(region), 'the shared region cannot touch the document')
+  assert.ok(!/MutationObserver/.test(region), 'the shared region cannot observe the DOM')
 })
 
 test('core.js: the export table re-exports every shared binding', () => {
@@ -100,7 +119,9 @@ test('core.js: the export table re-exports every shared binding', () => {
     'messageIdOf',
     'callIdOf',
     'parseRestoredTombstoneId',
+    'pendingRecallCards',
     'SURFACE_TYPES',
+    'surfacedRecallCards',
     'TOMBSTONE_KIND',
   ]) {
     assert.ok(new RegExp(`\\b${name}\\b`).test(table), `core.js export table must re-export ${name}`)

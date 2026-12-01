@@ -836,8 +836,8 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
   }
   return {
     text: added === 0
-      ? '选中的消息已在删除队列中，将在下一次请求开始时生效。'
-      : `已加入删除队列：${added} 条消息将在下一次请求开始时从模型上下文移除，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。批次 ${batchId.slice(0, 8)}，下一次请求生效后可用 /ctxmgr undo-batch 撤销。${added < targets.length ? `另有 ${targets.length - added} 条已在队列中，不重复入队。` : ''}重放时若某个序号已被更早的操作移除，会记为「跳过」而不是报错。`,
+      ? '选中的消息已在删除队列中，将在下一次请求开始时生效。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。'
+      : `已加入删除队列：${added} 条消息将在下一次请求开始时从模型上下文移除，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。批次 ${batchId.slice(0, 8)}，下一次请求生效后可用 /ctxmgr undo-batch 撤销。${added < targets.length ? `另有 ${targets.length - added} 条已在队列中，不重复入队。` : ''}重放时若某个序号已被更早的操作移除，会记为「跳过」而不是报错。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。`,
     count: added,
     estimatedFreedTokens,
     batchId,
@@ -919,8 +919,8 @@ async function restoreMessages(ctx, agent, tombstoneSeqs, options = {}) {
   }
   return {
     text: added === 0
-      ? '选中的删除记录已在恢复队列中，将在下一次请求开始时恢复。'
-      : `已加入恢复队列：${added} 条删除记录将在下一次请求开始时恢复到模型上下文。`,
+      ? '选中的删除记录已在恢复队列中，将在下一次请求开始时恢复。说明：DSH 要求恢复记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以恢复在下一回合开始时生效；弹窗「已删除」行与转录「已移出」卡的恢复按钮现在就会显示「已排队」，生效后原文回到模型上下文（助手消息追加为末尾副本）。'
+      : `已加入恢复队列：${added} 条删除记录将在下一次请求开始时恢复到模型上下文。说明：DSH 要求恢复记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以恢复在下一回合开始时生效；弹窗「已删除」行与转录「已移出」卡的恢复按钮现在就会显示「已排队」，生效后原文回到模型上下文（助手消息追加为末尾副本）。`,
     count: added,
     queued: true,
   }
@@ -1029,8 +1029,8 @@ async function deleteTurns(ctx, agent, turnNums, options = {}) {
   }
   return {
     text: added === 0
-      ? '选中的轮已在删除队列中，将在下一次请求开始时生效。'
-      : `已加入删除队列：${added} 轮对话将在下一次请求开始时从模型上下文移除，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。`,
+      ? '选中的轮已在删除队列中，将在下一次请求开始时生效。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。'
+      : `已加入删除队列：${added} 轮对话将在下一次请求开始时从模型上下文移除，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。`,
     turns: added,
     estimatedFreedTokens,
     batchId,

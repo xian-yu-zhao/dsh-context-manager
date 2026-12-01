@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.0
+
+- 新增（两相召回卡 / two-phase recall cards）：解决「删完之后必须进行一次会话才看见可恢复」——会话空闲时删除只写队列、墓碑要等下一回合才落地，所以之前那一刻界面上什么都没有。现在转录里出现一张**同一节点、两种相位**的卡片，锚在记录自身的 seq 上：`phase: 'pending'` 用未 ack 的 `plugin:context-manager/pending`（含 legacy `plugin:message-manager/pending`）**即时**渲染「已排队 · N 条 · 下一次请求生效」（只读）；墓碑落地后同一位置变成 `phase: 'deleted'` 的「已移出上下文 · N 条 · ↩恢复」，一键恢复。恢复走官方 `/ctxmgr restore <tombstoneSeq>` → `manager.executeCommand`，成功后卡显示「已排队」并禁用、**不做乐观隐藏**（真正消失发生在下一回合重放），失败就地显示宿主 `result.text`。
+- 新增（单 Definition，防双 claim）：仍只有一个 `context-manager-transcript-hide` Definition，`match` 依次认领「批内首条 pending」「墓碑」「被遮蔽原始行 / 工具 callId」，`buildViewNode` 按 `context.start.event.seq` 查卡表决定出「待生效卡 / 已移出卡 / `null`」。双 Definition 认领同一墓碑会触发 assembler 的双 claim 抛错，故不拆两个。卡节点 `key === context.key`、`target: 'chat'`、`anchorSeq = 记录自身 seq`、`visibility: 'visible'`、`groupTree: 'turn'`；`location` 取 `context.start.location`，空闲时是独立根。
+- 修复（僵尸卡）：`cards` 进 Definition 签名（`signatureOf` 拼 ids + callIds + 按 seq 升序的 `${phase}:${seq}:${count}:${restorable}:${pendingRestore}`），否则「恢复副本只追加、ids/callIds 不变」会让 `restorable: true` 的过期卡留在界面上；原位恢复使墓碑离表、`surfacedRecallCards` 不再产出，cards 变化触发重注册 → `buildViewNode` 返回 `null` → 卡消失。
+- 新增（共享 region 纯函数）：`surfacedRecallCards(events)` 只对**仍在 foldSurface.nodes** 的墓碑出 `deleted` 卡（离表天然涵盖原位恢复 / compaction 吞并 / 链式删除），跳过已被 assistant 副本恢复的墓碑；`pendingRecallCards(events)` 扫 pending（含 legacy）按 recordSeq 建表、扫 ack（`data.pendingSeq`）删已生效项、同 batchId 同 op 连续项折叠一组只组首进 cards，`op='restore' && targetSeq=墓碑seq` 回填墓碑卡 `pendingRestore: true`；畸形记录不抛不产卡。两者收进 `core.js` 的 `// #region shared:hidden-transcript` 并逐字节同步到 `client.js`，`test/shared.test.mjs` 漂移守卫与导出表同步扩展。
+- 新增（弹窗「待生效」区）：在「已删除」区之前插入只读小节，数据与转录卡同源（`pendingRecallCards`），行复用删除行样式 + warn chip，checkbox 一律 disabled，右文案「下一回合生效」，并提示「删除记录须写入回合步骤内，故下一回合生效；生效后变可恢复条目」。**待生效行不给恢复按钮**——墓碑 seq 尚不存在时 `restoreMessages` 会静默跳过。
+- 文案（宿主排队说明）：`index.js` 的 `deleteMessages` / `deleteTurns` / `restoreMessages` 三处排队返回补一句机制说明——DSH 要求删除/恢复记录写在回合步骤内，当前会话没有可安全写入的步骤（空闲，或目标含进行中步骤），所以记录在下一回合开始时写入/生效；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后成为可恢复记录。只改返回的 `text` 字符串，即时分支（工具路径）与墓碑 / 队列 / ack / restore / compact / 台账逻辑一行未动。
+- 新增（client.test vm 冒烟）：新建 `test/client.test.mjs`，在 vm 沙箱里用假 `window.__ModuleLoader__` 捕获工厂、假 React（`createElement` + hook 桩）与假 `ctx`（effect/locale/slots/remote.commands/sessions/uiSession/uiConversation），断言墓碑 context 的 `buildViewNode` 八字段形状与 `data.phase`、原位恢复后返回 `null`、pending 组首出卡而同批第二条 `match` 返回 `null`、`match` 对畸形输入不抛、keyed slot 注册参数与 `recall.restore` 注入、以及组件在 `restorable` / `pendingRestore` / 抛错各分支下的禁用与文案。
+- 文档：README 的 Transcript sync 小节新增「Two-phase recall cards」（两相数据源 / 出现时机 / 弹窗待生效区 / 排队语义 / `groupTree: 'turn'` 分组副作用 / keyed slot 命名空间化）与 Changelog 指针；`docs/transcript-sync.md` 补两相卡数据源与出现时机表、节点形状、渲染器注册契约、cards 进签名、恢复排队语义与新增风险；`docs/DETAIL.md` / `docs/DETAIL.zh.md` 的行为限制段同步 1.10.0 口径。
+- 兼容：不引入任何运行时依赖（`dependencies` 仍为空），不写 `engines.dsh`；bundle id `include:context-manager`、会话日志格式、墓碑 / 持久队列 / ack / 台账语义不变，旧墓碑与旧排队记录照常识别。卡片属于 Transcript sync，`syncTranscript: false` 时无卡也无隐藏。
+
 ## 1.9.0
 
 - 新增（转录同步 / transcript sync）：删除、整轮删除、`clean` 与 `compact` 之后，被移出模型上下文的行也**从聊天转录里隐藏**，不再出现「删了还在眼前」。隐藏只作用于客户端渲染，会话日志、模型 surface、墓碑、持久队列、ack、台账与 `compact` 语义一行未改；默认开启。机制是对 `ctx.uiConversation.events.register` 注册一个常驻的 `exclusive` Definition（target `chat`，`buildViewNode: () => null`），按**消息 UUID / 工具 callId** 匹配——`match(event)` 既无 sessionId 也无 Context，Definition 注册表全局唯一，所以绝不能按 seq 匹配。
