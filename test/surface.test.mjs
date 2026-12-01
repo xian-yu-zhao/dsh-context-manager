@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {
+// Resolve the shared helpers next to this test file: a static specifier would
+// have to be a literal, and an absolute file URL breaks on any other checkout.
+const {
   buildRecall,
   deletedFromSurface,
   foldSurface,
@@ -12,7 +14,7 @@ import {
   tombstoneData,
   TOMBSTONE_KIND,
   turnsFromSurface,
-} from 'file:///C:/Users/25281/Documents/deepseek-harness/default-workspace/plugins/dsh-context-manager/core.js'
+} = await import(new URL('../core.js', import.meta.url).href)
 
 const text = (chars) => [{ type: 'text', text: 'x'.repeat(chars) }]
 const textOf = (value) => [{ type: 'text', text: value }]

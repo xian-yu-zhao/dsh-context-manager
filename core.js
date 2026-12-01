@@ -7,14 +7,444 @@
  * while the raw log and the Chat transcript stay intact.
  */
 
+// #region shared:hidden-transcript
+// Everything between these markers is copied byte for byte into the client
+// bundle (client.js), which is a classic script and cannot import this module.
+// Keep the region free of `export`, imports, and any dependency outside it: the
+// drift guard in test/shared.test.mjs compares both copies literally.
+
 /** Surface event types that participate in the model-visible surface. */
-export const SURFACE_TYPES = new Set([
+const SURFACE_TYPES = new Set([
   'system/message',
   'developer/message',
   'user/message',
   'assistant/message',
   'tool/result',
 ])
+
+/** Source kind this plugin writes for its invisible tombstones. */
+const TOMBSTONE_KIND = 'context-manager'
+/** Source kinds older releases wrote; their tombstones stay restorable. */
+const LEGACY_TOMBSTONE_KINDS = Object.freeze(['message-manager'])
+
+/** Whether one message source kind belongs to this plugin, current or legacy. */
+function isTombstoneKind(kind) {
+  return kind === TOMBSTONE_KIND || LEGACY_TOMBSTONE_KINDS.includes(kind)
+}
+
+/** Whether one event is an empty context-manager tombstone, current or legacy kind. */
+function isTombstone(event) {
+  return event !== undefined
+    && event !== null
+    && event.type === 'developer/message'
+    && Array.isArray(event.data?.message?.content)
+    && event.data.message.content.length === 0
+    && isTombstoneKind(event.data?.message?.source?.kind)
+    && event.surfaceOp !== null
+    && typeof event.surfaceOp === 'object'
+    && event.surfaceOp.op === 'replace'
+}
+
+/** Parse a `restored-assistant-<tombstoneSeq>-…` marker id back to its tombstone seq. */
+function parseRestoredTombstoneId(id) {
+  if (typeof id !== 'string' || !id.startsWith('restored-assistant-')) return undefined
+  const rest = id.slice('restored-assistant-'.length)
+  const dash = rest.indexOf('-')
+  if (dash <= 0) return undefined
+  const seq = Number(rest.slice(0, dash))
+  return Number.isSafeInteger(seq) ? seq : undefined
+}
+
+/** Fold raw log events into the current surface sequence list. */
+function foldSurface(events) {
+  const nodes = []
+  const bySeq = new Map()
+  let uncertain = false
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue
+    if (!Number.isSafeInteger(event.seq)) continue // a log object without a seq cannot be indexed
+    bySeq.set(event.seq, event)
+    if (!SURFACE_TYPES.has(event.type)) continue
+    const op = event.surfaceOp
+    if (op === undefined) continue
+    if (op === 'append') {
+      nodes.push(event.seq)
+      continue
+    }
+    if (op !== null && typeof op === 'object' && op.op === 'replace') {
+      const start = nodes.indexOf(op.startSeq)
+      const end = nodes.indexOf(op.endSeq)
+      if (start >= 0 && end >= start) nodes.splice(start, end - start + 1, event.seq)
+      else uncertain = true
+    }
+  }
+  return { nodes, bySeq, uncertain }
+}
+
+/** Message UUID carried by one event, or undefined when the event has none. */
+function messageIdOf(event) {
+  if (event === null || typeof event !== 'object') return undefined
+  const raw = event.type === 'user/message' ? event.data?.id : event.data?.message?.id
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined
+}
+
+/** Tool-call id carried by one event, or undefined when the event has none. */
+function callIdOf(event) {
+  if (event === null || typeof event !== 'object') return undefined
+  let raw
+  if (event.type === 'tool/call') {
+    raw = event.data?.callId
+  } else if (event.type === 'tool/result') {
+    raw = event.data?.message?.source?.callId ?? event.data?.message?.toolCallId
+  } else if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') {
+    raw = event.data?.rootCallId
+  }
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined
+}
+
+/**
+ * Compute the transcript rows the Chat view must hide to mirror the surface.
+ *
+ * The Chat transcript renders append-origin events only, so a surface
+ * replacement (the plugin's tombstone) is invisible to it: deleted rows keep
+ * rendering, and the tombstone itself renders as an empty context line (the
+ * developer message definition has no append-only filter). This helper turns
+ * one session window into the exact sets the client needs: message UUIDs
+ * (`ids`) and tool call ids (`callIds`).
+ *
+ * Rules, all derived from the same log:
+ * - every tombstone is hidden, wherever it sits and whether or not it still
+ *   owns its surface slot;
+ * - a developer restore copy is hidden too: restore writes an in-place
+ *   replacement that the host renders as a second context row;
+ * - the originals a tombstone still shadows are resolved through
+ *   `sourceEventSeqs` (chained, cycle-safe, depth-capped);
+ * - assistant rows are hidden only when every assistant of their turn is
+ *   shadowed and that turn's start is inside the window: a partial deletion
+ *   keeps the assistant visible on purpose, so the transcript never shows half
+ *   a turn;
+ * - tool call ids stay hidden only while the tombstone that owns them sits on
+ *   the surface and no assistant restore copy released the group; the replayed
+ *   lifecycle reuses the same callId, so claiming it would hide the replay.
+ *
+ * Pure: never throws on malformed input, never mutates it, and never reads
+ * plugin settings.
+ * @param input - session window: bare events or {type:'event'|'transient',event}.
+ * @param options - { maxChainDepth } cap for sourceEventSeqs walks (default 8).
+ * @returns hidden sets plus the diagnostics the Host and the tests need.
+ */
+function hiddenTranscriptEntries(input, options = {}) {
+  const maxChainDepth = Number.isSafeInteger(options?.maxChainDepth) && options.maxChainDepth >= 0
+    ? options.maxChainDepth
+    : 8
+  const events = []
+  if (Array.isArray(input)) {
+    for (const raw of input) {
+      if (raw === null || typeof raw !== 'object') continue
+      // Transient rows never become log events; wrappers are unwrapped so a
+      // client can pass its window entries unchanged.
+      const event = raw.type === 'transient' ? null : (raw.event ?? raw)
+      if (event === null || typeof event !== 'object') continue
+      if (!Number.isSafeInteger(event.seq)) continue
+      events.push(event)
+    }
+  }
+
+  const folded = foldSurface(events)
+  const nodes = folded.nodes
+  const bySeq = folded.bySeq
+  const nodeSet = new Set(nodes)
+  const nodeEvents = []
+  for (const seq of nodes) {
+    const event = bySeq.get(seq)
+    if (event !== undefined) nodeEvents.push(event)
+  }
+  let uncertain = folded.uncertain === true
+
+  const tombstones = events.filter(isTombstone)
+  const tombstoneSeqSet = new Set()
+  const tombstoneSeqs = []
+  for (const tombstone of tombstones) {
+    tombstoneSeqSet.add(tombstone.seq)
+    tombstoneSeqs.push(tombstone.seq)
+  }
+
+  // Restore evidence per tombstone: an assistant copy at the tail names its
+  // tombstone in the message id; an in-place restore replaces the tombstone
+  // node itself and names it in sourceEventSeqs.
+  const restoredByCopy = new Set()
+  const restoredInPlace = new Set()
+  const replaySeqs = []
+  for (const event of nodeEvents) {
+    if (event.type === 'assistant/message') {
+      const seq = parseRestoredTombstoneId(event.data?.message?.id)
+      if (seq !== undefined) {
+        restoredByCopy.add(seq)
+        replaySeqs.push(event.seq)
+      }
+      continue
+    }
+    if (event.type !== 'user/message' && event.type !== 'developer/message') continue
+    if (isTombstone(event)) continue
+    const op = event.surfaceOp
+    if (op === null || typeof op !== 'object' || op.op !== 'replace') continue
+    if (op.startSeq !== op.endSeq) continue
+    const sources = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
+    if (tombstoneSeqSet.has(op.startSeq) && sources.includes(op.startSeq)) {
+      restoredInPlace.add(op.startSeq)
+    }
+  }
+
+  // In-place developer restore copies render forever (no append filter), so
+  // they are hidden on their own, independently of any surface state.
+  const devRestoreCopies = []
+  for (const event of events) {
+    if (event.type !== 'developer/message' || isTombstone(event)) continue
+    const op = event.surfaceOp
+    if (op === null || typeof op !== 'object' || op.op !== 'replace') continue
+    if (op.startSeq !== op.endSeq) continue
+    const sources = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
+    if (sources.some((seq) => tombstoneSeqSet.has(seq))) devRestoreCopies.push(event)
+  }
+
+  const restoredTombstoneSeqs = []
+  for (const seq of restoredByCopy) restoredTombstoneSeqs.push(seq)
+  for (const seq of restoredInPlace) {
+    if (!restoredByCopy.has(seq)) restoredTombstoneSeqs.push(seq)
+  }
+  const isRestored = (seq) => restoredByCopy.has(seq) || restoredInPlace.has(seq)
+
+  const shadowedUuids = new Map() // uuid -> shadowed row seq
+  const candidateAssistants = new Map() // uuid -> { seq, turn, tombstoneSeq }
+  const candidateCallIds = new Map() // callId -> { tombstoneSeqs: Set, toolSeqs: [] }
+  const missingSeqs = []
+  const degradedTombstoneSeqs = []
+  const detachedTombstoneSeqs = []
+
+  const classify = (target, tombstoneSeq) => {
+    if (target.type === 'user/message' || target.type === 'developer/message') {
+      if (target.type === 'developer/message') {
+        const content = target.data?.message?.content
+        const empty = !Array.isArray(content) || content.length === 0
+        // An empty developer row that is not one of our tombstones is host
+        // context with nothing to hide; never claim it.
+        if (empty && !isTombstone(target)) return
+      }
+      const id = messageIdOf(target)
+      if (id !== undefined) shadowedUuids.set(id, target.seq)
+      return
+    }
+    if (target.type === 'assistant/message') {
+      const id = messageIdOf(target)
+      if (id === undefined) return
+      const turn = Number.isSafeInteger(target.data?.turn) ? target.data.turn : undefined
+      candidateAssistants.set(id, { seq: target.seq, turn, tombstoneSeq })
+      // Scan the blocks here rather than reusing a helper defined below this
+      // region: the region is copied into the classic-script client and must
+      // not reach outside itself.
+      const content = target.data?.message?.content
+      if (!Array.isArray(content)) return
+      for (const block of content) {
+        if (block === null || typeof block !== 'object') continue
+        if (block.type !== 'tool-call' || typeof block.id !== 'string' || block.id.length === 0) continue
+        const callEntry = candidateCallIds.get(block.id)
+        if (callEntry === undefined) {
+          candidateCallIds.set(block.id, { tombstoneSeqs: new Set([tombstoneSeq]), toolSeqs: [] })
+        } else {
+          callEntry.tombstoneSeqs.add(tombstoneSeq)
+        }
+      }
+      return
+    }
+    if (target.type === 'tool/result') {
+      const callId = callIdOf(target)
+      if (callId === undefined) return
+      const existing = candidateCallIds.get(callId)
+      if (existing !== undefined) {
+        existing.tombstoneSeqs.add(tombstoneSeq)
+        existing.toolSeqs.push(target.seq)
+        return
+      }
+      candidateCallIds.set(callId, { tombstoneSeqs: new Set([tombstoneSeq]), toolSeqs: [target.seq] })
+    }
+  }
+
+  for (const tombstone of tombstones) {
+    const seq = tombstone.seq
+    const onSurface = nodeSet.has(seq)
+    if (!onSurface && isRestored(seq)) continue // released by a restore
+    // Not on the surface and not restored: an outer replacement (compaction)
+    // swallowed the tombstone. The deletion still stands, so its targets stay
+    // hidden and the tombstone joins the hidden set like any other.
+    if (!onSurface) detachedTombstoneSeqs.push(seq)
+    const targets = Array.isArray(tombstone.sourceEventSeqs) ? tombstone.sourceEventSeqs : []
+    const usable = targets.filter((target) => Number.isSafeInteger(target))
+    if (usable.length === 0) {
+      // No usable pointers: hide the tombstone itself and guess nothing.
+      degradedTombstoneSeqs.push(seq)
+      continue
+    }
+    const visited = new Set()
+    const walk = (fromSeq, depth) => {
+      if (!Number.isSafeInteger(fromSeq)) return
+      if (visited.has(fromSeq)) return
+      if (depth > maxChainDepth) {
+        uncertain = true
+        return
+      }
+      visited.add(fromSeq)
+      const target = bySeq.get(fromSeq)
+      if (target === undefined) {
+        missingSeqs.push(fromSeq)
+        return
+      }
+      const op = target.surfaceOp
+      if (op === undefined) return // not a surface row: nothing to shadow
+      if (op === 'append') {
+        classify(target, seq)
+        return
+      }
+      if (op !== null && typeof op === 'object' && op.op === 'replace') {
+        // Chained deletion: follow the replacement's own sources (restore
+        // copies, older tombstones, compaction nodes).
+        const sources = Array.isArray(target.sourceEventSeqs) ? target.sourceEventSeqs : []
+        for (const source of sources) walk(source, depth + 1)
+      }
+    }
+    for (const target of usable) walk(target, 0)
+  }
+
+  // Per-turn gate: an assistant row is only claimed when the whole turn's
+  // append-origin assistant rows are shadowed and the turn start is in the
+  // window. A truncated window (turn/start missing) keeps everything visible.
+  const assistantsByTurn = new Map()
+  const startedTurns = new Set()
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      const turn = event.data?.turn
+      if (Number.isSafeInteger(turn)) startedTurns.add(turn)
+      continue
+    }
+    if (event.type !== 'assistant/message' || event.surfaceOp !== 'append') continue
+    // Assistant restore copies are visible by design: they must not count as an
+    // unshadowed assistant of their turn, or restoring would block hiding the
+    // original it re-materialises.
+    if (parseRestoredTombstoneId(event.data?.message?.id) !== undefined) continue
+    const turn = event.data?.turn
+    if (!Number.isSafeInteger(turn)) continue
+    const id = messageIdOf(event)
+    if (id === undefined) continue
+    const list = assistantsByTurn.get(turn) ?? []
+    list.push(id)
+    assistantsByTurn.set(turn, list)
+  }
+
+  const candidatesByTurn = new Map()
+  const gatedAssistantSeqs = []
+  for (const [id, info] of candidateAssistants) {
+    if (info.turn === undefined) {
+      gatedAssistantSeqs.push(info.seq)
+      continue
+    }
+    const list = candidatesByTurn.get(info.turn) ?? []
+    list.push([id, info])
+    candidatesByTurn.set(info.turn, list)
+  }
+  const hiddenAssistants = new Map() // uuid -> { seq }
+  for (const [turn, candidates] of candidatesByTurn) {
+    const inventory = assistantsByTurn.get(turn) ?? []
+    const covered = inventory.every((id) => candidateAssistants.has(id))
+    if (startedTurns.has(turn) && covered) {
+      for (const [id, info] of candidates) hiddenAssistants.set(id, { seq: info.seq })
+    } else {
+      for (const [, info] of candidates) gatedAssistantSeqs.push(info.seq)
+    }
+  }
+
+  // Call ids are released together with a restored group: the replay reuses
+  // the same callId, so claiming it would hide the replayed tool row too.
+  const releasedCallIds = []
+  const finalCallIds = []
+  for (const [callId, info] of candidateCallIds) {
+    let active = false
+    for (const ts of info.tombstoneSeqs) {
+      if (!restoredByCopy.has(ts)) { active = true; break }
+    }
+    if (!active) {
+      releasedCallIds.push(callId)
+      continue
+    }
+    finalCallIds.push(callId)
+  }
+
+  const keyBySeq = new Map()
+  const pushKey = (entry) => {
+    const key = `${entry.seq}:${entry.kind}`
+    if (!keyBySeq.has(key)) keyBySeq.set(key, entry)
+  }
+  for (const tombstone of tombstones) pushKey({ seq: tombstone.seq, kind: 'tombstone', id: messageIdOf(tombstone) })
+  for (const event of devRestoreCopies) pushKey({ seq: event.seq, kind: 'dev-restore-copy', id: messageIdOf(event) })
+  for (const [id, seq] of shadowedUuids) pushKey({ seq, kind: 'shadowed', id })
+  for (const [id, info] of hiddenAssistants) pushKey({ seq: info.seq, kind: 'assistant', id })
+  for (const callId of finalCallIds) {
+    for (const seq of candidateCallIds.get(callId).toolSeqs) pushKey({ seq, kind: 'shadowed', callId })
+  }
+  const keys = [...keyBySeq.values()].sort((a, b) => (a.seq - b.seq) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0))
+  for (const entry of keys) {
+    if (entry.id === undefined) delete entry.id
+  }
+
+  const ids = []
+  for (const tombstone of tombstones) {
+    const id = messageIdOf(tombstone)
+    if (id !== undefined) ids.push(id)
+  }
+  for (const event of devRestoreCopies) {
+    const id = messageIdOf(event)
+    if (id !== undefined) ids.push(id)
+  }
+  for (const id of shadowedUuids.keys()) ids.push(id)
+  for (const id of hiddenAssistants.keys()) ids.push(id)
+
+  const seqs = []
+  for (const seq of shadowedUuids.values()) seqs.push(seq)
+  for (const seq of tombstoneSeqs) seqs.push(seq)
+  for (const event of devRestoreCopies) seqs.push(event.seq)
+  for (const info of hiddenAssistants.values()) seqs.push(info.seq)
+
+  const sortedNumbers = (values) => [...new Set(values)].sort((a, b) => a - b)
+  return {
+    ids: [...new Set(ids)].sort(),
+    callIds: [...new Set(finalCallIds)].sort(),
+    seqs: sortedNumbers(seqs),
+    keys,
+    shadowedSeqs: sortedNumbers([...shadowedUuids.values()]),
+    tombstoneSeqs: sortedNumbers(tombstoneSeqs),
+    devRestoreCopySeqs: sortedNumbers(devRestoreCopies.map((event) => event.seq)),
+    restoredTombstoneSeqs: sortedNumbers(restoredTombstoneSeqs),
+    replaySeqs: sortedNumbers(replaySeqs),
+    missingSeqs: sortedNumbers(missingSeqs),
+    degradedTombstoneSeqs: sortedNumbers(degradedTombstoneSeqs),
+    detachedTombstoneSeqs: sortedNumbers(detachedTombstoneSeqs),
+    gatedAssistantSeqs: sortedNumbers(gatedAssistantSeqs),
+    releasedCallIds: [...new Set(releasedCallIds)].sort(),
+    uncertain,
+  }
+}
+// #endregion shared:hidden-transcript
+
+export {
+  callIdOf,
+  foldSurface,
+  hiddenTranscriptEntries,
+  isTombstone,
+  isTombstoneKind,
+  LEGACY_TOMBSTONE_KINDS,
+  messageIdOf,
+  parseRestoredTombstoneId,
+  SURFACE_TYPES,
+  TOMBSTONE_KIND,
+}
 
 /** Message carried by one surface event, or undefined for non-surface events. */
 export function messageOf(event) {
@@ -94,31 +524,7 @@ export function previewOf(message, limit = 160) {
   return text.length > limit ? `${text.slice(0, limit - 1)}…` : text
 }
 
-/** Fold raw log events into the current surface sequence list. */
-export function foldSurface(events) {
-  const nodes = []
-  const bySeq = new Map()
-  let uncertain = false
-  for (const event of events) {
-    if (event === null || typeof event !== 'object') continue
-    if (!Number.isSafeInteger(event.seq)) continue // a log object without a seq cannot be indexed
-    bySeq.set(event.seq, event)
-    if (!SURFACE_TYPES.has(event.type)) continue
-    const op = event.surfaceOp
-    if (op === undefined) continue
-    if (op === 'append') {
-      nodes.push(event.seq)
-      continue
-    }
-    if (op !== null && typeof op === 'object' && op.op === 'replace') {
-      const start = nodes.indexOf(op.startSeq)
-      const end = nodes.indexOf(op.endSeq)
-      if (start >= 0 && end >= start) nodes.splice(start, end - start + 1, event.seq)
-      else uncertain = true
-    }
-  }
-  return { nodes, bySeq, uncertain }
-}
+
 
 /** Whether a surface event should appear in the management list. */
 function visibleSurfaceEvent(event) {
@@ -463,15 +869,7 @@ export function planDeletion(events, targetSeq) {
   }
 }
 
-/** Source kind this plugin writes for its invisible tombstones. */
-export const TOMBSTONE_KIND = 'context-manager'
-/** Source kinds older releases wrote; their tombstones stay restorable. */
-export const LEGACY_TOMBSTONE_KINDS = Object.freeze(['message-manager'])
 
-/** Whether one message source kind belongs to this plugin, current or legacy. */
-export function isTombstoneKind(kind) {
-  return kind === TOMBSTONE_KIND || LEGACY_TOMBSTONE_KINDS.includes(kind)
-}
 
 /** Shortest useful recall pointer: how many removed messages one tombstone names. */
 export const RECALL_MAX_ENTRIES = 8
@@ -542,15 +940,7 @@ export function tombstoneData(turn, step, id, batchId = undefined, recall = unde
   }
 }
 
-/** Parse a `restored-assistant-<tombstoneSeq>-…` marker id back to its tombstone seq. */
-export function parseRestoredTombstoneId(id) {
-  if (typeof id !== 'string' || !id.startsWith('restored-assistant-')) return undefined
-  const rest = id.slice('restored-assistant-'.length)
-  const dash = rest.indexOf('-')
-  if (dash <= 0) return undefined
-  const seq = Number(rest.slice(0, dash))
-  return Number.isSafeInteger(seq) ? seq : undefined
-}
+
 
 /**
  * Classify the deleted records currently reachable from the surface.
@@ -676,18 +1066,7 @@ export function formatList(items, deleted = [], pending = [], limit = 30) {
   return lines.join('\n')
 }
 
-/** Whether one event is an empty context-manager tombstone, current or legacy kind. */
-export function isTombstone(event) {
-  return event !== undefined
-    && event !== null
-    && event.type === 'developer/message'
-    && Array.isArray(event.data?.message?.content)
-    && event.data.message.content.length === 0
-    && isTombstoneKind(event.data?.message?.source?.kind)
-    && event.surfaceOp !== null
-    && typeof event.surfaceOp === 'object'
-    && event.surfaceOp.op === 'replace'
-}
+
 
 /**
  * Group the surface's content nodes into conversation turns, oldest first.

@@ -40,7 +40,7 @@ import {
   formatList,
   formatTurns,
   hasToolChange,
-  isTombstoneKind,
+  isTombstone,
   itemsFromSurface,
   planClean,
   planDeletion,
@@ -85,6 +85,80 @@ const LEGACY_PENDING_TYPES = ['plugin:message-manager/pending']
 const LEGACY_ACK_TYPES = ['plugin:message-manager/ack']
 /** Messages that mean a replayed operation already happened; ack as skipped. */
 const IDEMPOTENT_MARKERS = ['已不在当前表面', '已经恢复', '已不在会话日志']
+/** Switch mirror for the client half; read latest from the session log window. */
+const SETTINGS_TYPE = 'plugin:context-manager/settings'
+
+/**
+ * Read the `syncTranscript` patch switch.
+ *
+ * Only an explicit `false` turns the Host transcript sync off. A missing config,
+ * a different type, or any other value keeps the default (on): a typo in a
+ * profile patch must never silently change what the transcript shows, and the
+ * client half defaults to on too, so both halves agree. An invalid value is
+ * reported once through the optional logger.
+ * @param config the plugin's patch config (the second `apply` argument).
+ * @param logger optional `ctx.logger` used to warn about a non-boolean value.
+ * @returns whether deleted entries should also disappear from the chat transcript.
+ */
+export function syncTranscriptEnabled(config, logger = undefined) {
+  if (config === null || typeof config !== 'object') return true
+  const value = config.syncTranscript
+  if (value === undefined) return true
+  if (typeof value === 'boolean') return value
+  logger?.warn?.(`context-manager: 配置项 syncTranscript 只接受布尔值，收到 ${typeof value}；按默认值 true（开启转录同步）处理。`)
+  return true
+}
+
+/**
+ * Per-plugin-instance settings-stamp cache: the last `syncTranscript` value this
+ * process wrote, keyed by session id. It spares the live-session sweep and the
+ * agent/created hook a log rescan on every repeat.
+ */
+const settingsCaches = new WeakMap()
+
+/** The settings-stamp cache owned by one plugin ctx. */
+function settingsCache(ctx) {
+  let cache = settingsCaches.get(ctx)
+  if (cache === undefined) {
+    cache = new Map()
+    settingsCaches.set(ctx, cache)
+  }
+  return cache
+}
+
+/**
+ * Append the `syncTranscript` settings record for one Session when its value
+ * changed.
+ *
+ * The record is a plugin record, so it appends without an open turn/step and
+ * travels with the log across restarts — the same shape as pending/ack/batch.
+ * The client half reads the newest one out of its session window. Writing stays
+ * idempotent across reloads twice over: the newest existing settings record is
+ * compared first (a process restart does not re-stamp the same value), and the
+ * per-ctx cache short-circuits repeated in-process calls before the scan.
+ * @returns whether a record was appended.
+ */
+function ensureSettingsRecord(ctx, session, enabled) {
+  const cache = settingsCache(ctx)
+  if (cache.get(session.id) === enabled) return false
+  let latest
+  for (const event of session.snapshotEvents()) {
+    const record = pluginRecordOf(event)
+    if (record !== undefined && record.type === SETTINGS_TYPE) latest = record
+  }
+  cache.set(session.id, enabled)
+  if (latest !== undefined && latest.data?.syncTranscript === enabled) return false
+  try {
+    appendPluginRecord(session, SETTINGS_TYPE, { syncTranscript: enabled })
+    return true
+  } catch (error) {
+    // Keep the cache empty for this session so the next sweep retries instead of
+    // believing the value was published.
+    cache.delete(session.id)
+    ctx.logger?.warn?.(`context-manager: 无法写入转录同步设置记录：${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+}
 
 /** Resolve the live Session behind one command/tool agent. */
 function liveSession(ctx, agent) {
@@ -211,17 +285,8 @@ function appendTombstones(session, runs, turn, step, batchId = undefined) {
 }
 
 /** Whether one event is an empty context-manager tombstone, current or legacy kind. */
-function isTombstone(event) {
-  return event !== undefined
-    && event !== null
-    && event.type === 'developer/message'
-    && Array.isArray(event.data?.message?.content)
-    && event.data.message.content.length === 0
-    && isTombstoneKind(event.data?.message?.source?.kind)
-    && event.surfaceOp !== null
-    && typeof event.surfaceOp === 'object'
-    && event.surfaceOp.op === 'replace'
-}
+// `isTombstone` now lives in core.js (shared with the client half's transcript
+// helper) and is imported above; the Host keeps using exactly that definition.
 
 /** Tool-call blocks carried by one assistant message. */
 function assistantToolCalls(event) {
@@ -1224,10 +1289,34 @@ function parseCommand(rawInput) {
   return { op: 'invalid', reason: `未知子命令 “${parts[0]}”。` }
 }
 
-export function apply(ctx) {
+export function apply(ctx, config) {
+  // Read the patch switch once per activation: it only decides whether the client
+  // half hides transcript rows, never how deletions, tombstones or the queue work.
+  const syncTranscript = syncTranscriptEnabled(config, ctx.logger)
+  const stampSessionSettings = (session) => {
+    if (session === undefined || session === null || typeof session.id !== 'string') return
+    try {
+      ensureSettingsRecord(ctx, session, syncTranscript)
+    } catch (error) {
+      ctx.logger?.warn?.(`context-manager: 无法写入转录同步设置记录：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   for (const liveAgent of ctx.agents.list()) ensureAgentListener(ctx, liveAgent)
+  // Publish the switch into every live Session's log so the client half can follow
+  // it without a config channel; a Session receives one record per value only.
+  ctx.effect(() => {
+    for (const liveSession of ctx.sessions.list()) stampSessionSettings(liveSession)
+    return () => {}
+  }, 'context-manager: transcript sync settings')
   const stopCreated = ctx.on('agent/created', (payload) => {
-    if (payload !== undefined) ensureAgentListener(ctx, payload.agent)
+    if (payload === undefined) return
+    ensureAgentListener(ctx, payload.agent)
+    const createdSession = payload.session ?? (payload.agent !== undefined && payload.agent !== null
+      && typeof payload.agent.id === 'string'
+      ? ctx.sessions.get(payload.agent.id)
+      : undefined)
+    stampSessionSettings(createdSession)
   })
 
   const command = ctx.commands.register({

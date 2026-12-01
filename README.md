@@ -4,7 +4,7 @@ A DSH (DeepSeek Harness) plugin that adds a **Context manager** entry to the ses
 
 *中文定位：在会话标题栏增加「上下文管理」入口，按条或按整轮移除模型上下文，之后还能恢复；原始会话日志、聊天记录与审计数据始终保留。*
 
-- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.8.1` · License: MIT
+- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.9.0` · License: MIT
 - Type: Cordis bundle (Host half + Web Client half), plain JavaScript, **no build step, no third-party dependencies**
 - Compatible with DSH `0.2.1-rc.2` and above (`0.2.2-rc.5` verified)
 
@@ -20,9 +20,9 @@ Long sessions accumulate error logs, pasted code, failed instructions, verbose t
 
 | Source | `target` value | Notes |
 |--------|----------------|-------|
-| npm (primary) | `@xian-yu-zhao/dsh-context-manager@1.8.1` | Published on [npm](https://www.npmjs.com/package/@xian-yu-zhao/dsh-context-manager) with `access: public`; omit the version to take `latest` |
+| npm (primary) | `@xian-yu-zhao/dsh-context-manager@1.9.0` | Published on [npm](https://www.npmjs.com/package/@xian-yu-zhao/dsh-context-manager) with `access: public`; omit the version to take `latest` |
 | GitHub | `github:xian-yu-zhao/dsh-context-manager` | Same code straight from the repo; use when the registry is unreachable |
-| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-1.8.1.tgz` | Release asset / `npm pack` |
+| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-1.9.0.tgz` | Release asset / `npm pack` |
 | Local dir | `link:C:\path\to\dsh-context-manager` | Dev install; reinstall to pick up Host edits |
 
 Refresh the Web page (F5) or restart after installing — a list icon appears on the right of the session title bar.
@@ -32,12 +32,12 @@ Migrating from the deprecated `dsh-message-manager` (1.5.0) or from the unscoped
 ```text
 plugin_manager remove_bundle target=dsh-message-manager
 plugin_manager remove_bundle target=dsh-context-manager
-plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.8.1
+plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.9.0
 ```
 
 The bundle id stays `include:context-manager` and the session log format is unchanged, so old tombstones (`kind: message-manager`) and queued records (`plugin:message-manager/pending` / `ack`) are read as before — no log cleanup needed. The unscoped `dsh-context-manager` is deprecated on npm in favour of the scoped package, which is the canonical release line (`latest` tracks the current version; npm forbids republishing a version, so fixes always ship under a new number). All sources install the same bundle — pick one, do not install twice.
 
-**中文说明：** 任选来源安装，**npm 作用域包是主渠道**（`@xian-yu-zhao/dsh-context-manager`，`latest` 即表格里的 `1.8.1`），GitHub / tgz / 本地目录是同一份代码的备用来源。从 `dsh-message-manager`（1.5.0）或无作用域的 `dsh-context-manager`（≤1.7.4）迁移：先 remove 旧包再 install 作用域包。bundle id 仍是 `include:context-manager`、日志格式未变，旧墓碑与排队记录照常识别，无需清理日志。无作用域包已在 npm 标记 deprecated，以作用域包为准；同一插件 id 只装一份。
+**中文说明：** 任选来源安装，**npm 作用域包是主渠道**（`@xian-yu-zhao/dsh-context-manager`，`latest` 即表格里的 `1.9.0`），GitHub / tgz / 本地目录是同一份代码的备用来源。从 `dsh-message-manager`（1.5.0）或无作用域的 `dsh-context-manager`（≤1.7.4）迁移：先 remove 旧包再 install 作用域包。bundle id 仍是 `include:context-manager`、日志格式未变，旧墓碑与排队记录照常识别，无需清理日志。无作用域包已在 npm 标记 deprecated，以作用域包为准；同一插件 id 只装一份。
 
 ## Requirements
 
@@ -56,8 +56,9 @@ The bundle id stays `include:context-manager` and the session log format is unch
 | **Recall by seq（按 seq 召回）** | Tombstones carry a short `{ seq, role, preview }` pointer; raw events stay in the log, readable via session-query tools. |
 | **Local compaction（局部压缩）** | `/ctxmgr compact <start> <end>` sends only the user selection to the official engine. |
 | **No-message-rewrite（不改原文）** | Only empty developer messages are appended as surface replacements; the original log is never rewritten. |
+| **Transcript sync（转录同步）** | Since 1.9.0 the chat transcript follows the surface too: deleted rows and tombstones disappear, restores bring them back. On by default; `syncTranscript: false` returns to the 1.8.x transcript. |
 
-**中文说明：** 核心是**可逆性 + 原日志只增不改 + 按 seq 审计**——不重写消息，只追加空 developer 消息做表面替换，每次操作留台账可追溯撤回。
+**中文说明：** 核心是**可逆性 + 原日志只增不改 + 按 seq 审计**——不重写消息，只追加空 developer 消息做表面替换，每次操作留台账可追溯撤回。1.9.0 起聊天转录也跟随模型表面（默认开，可整体关闭）。
 
 ## Use cases
 
@@ -91,6 +92,32 @@ Tool parameters: `seqs` (message / turn / record seq per action), `start` / `end
 
 **Dialog**: title-bar list icon → **Context manager**. Sections: budget + token clean (top, with a **预览 / Preview** button that runs the same dry run and keeps your selection), turns (per-turn delete), current messages (collapsed by default; filter by role affects display only, user rows are **protected**), deleted (restore per record, batch id shown, falls back to recall pointer). The confirm bar reports total messages removed and estimated tokens freed. Deletion affects **later model requests** only.
 
+## Transcript sync
+
+Up to 1.8.x a deletion moved a message out of the **model context** while the chat transcript kept showing it — and the tombstone itself rendered as one empty context row. Since 1.9.0 the Host transcript follows the surface: deleted rows, tombstones and the duplicate left by an in-place restore are hidden, and a restore brings the row back where it belongs.
+
+| Situation | Transcript |
+|-----------|------------|
+| Deleted user / context message | Hidden; `restore` shows it again in place (the copy replaces the tombstone) |
+| Deleted assistant text | Hidden; `restore` appends a visible copy at the tail while the original row stays hidden |
+| Deleted tool group | The whole tool row is hidden by `callId`; restoring the group re-releases that id, so exactly one row returns (the replayed result) |
+| Partially cleaned turn | Assistant rows stay visible. Claiming one assistant row folds the whole turn node into an empty "worked for Xs" row, so here the transcript is deliberately left ahead of the model surface |
+
+The switch lives in the plugin patch config and is **on by default**:
+
+```yaml
+# profile cordis.patch.yml
+- id: context-manager
+  config:
+    syncTranscript: false
+```
+
+Reload the Host entry after editing (`plugin_manager set_plugin` disable → enable): the client reads the new value from the session log on its next transcript update, no page refresh needed. Only a boolean `false` disables it — a missing or invalid value keeps the default on.
+
+Nothing about deletion changes: the raw session log, the model surface, tombstones, the durable queue, the ledger and `compact` are untouched, and with the switch off the chat transcript behaves exactly as in 1.8.x. Known leftovers: a failed turn may keep an empty process row (`llm/retry` carries no message UUID), hiding is row-level rather than step-level, a session switch can briefly apply the previous hidden set, and a forked child restores its rows once you switch to it. Mechanism, decisions and DSH source evidence: [docs/transcript-sync.md](docs/transcript-sync.md).
+
+**中文说明：** 1.9.0 起聊天转录跟随模型表面：被删除的行、墓碑空行与「原位恢复后重复的副本」都隐藏，恢复后按语义重现（用户/上下文原位、助手末尾副本、工具组一条）。局部清理整轮时助手行有意保留可见——硬藏它会把这轮折叠成「工作了 X 秒」空壳。开关 `syncTranscript` 在插件 patch 配置里，默认开，只有显式 `false` 才关闭；改完重载宿主 entry 即可，客户端无需刷新页面。原始日志、模型表面、队列与台账完全不受影响。
+
 ## Boundaries & limitations
 
 | Plugin / category | What it does | Our boundary |
@@ -102,7 +129,7 @@ Tool parameters: `seqs` (message / turn / record seq per action), `start` / `end
 
 Same-name plugins are not us — the canonical package is `@xian-yu-zhao/dsh-context-manager` ([xian-yu-zhao/dsh-context-manager](https://github.com/xian-yu-zhao/dsh-context-manager)); `@sulytwelve/dsh-context-manager` is a different plugin. **A scalpel, not a compressor and not a memory store.**
 
-Two limits worth knowing up front: deleted messages **still appear in chat history** (the dialog and later model requests use the current surface), and restoring an assistant message appends a copy at the end rather than back in place. Full list below.
+Two limits worth knowing up front: deletion is **not erasure** — the raw session log and chat history file keep everything, only the model context and (since 1.9.0) the rendered chat transcript are trimmed, and only for rows this plugin deleted — and restoring an assistant message appends a copy at the end rather than back in place. Full list below.
 
 ## Deep mechanics
 
@@ -110,12 +137,13 @@ Deletion is an append-only surface replacement; targets in earlier steps apply i
 
 Token figures — the `≈N tok` labels, the total, and the `clean` ranking — price ASCII text at 4 characters per token (the same density as DSH's `dsh-token-meter`) and CJK / full-width characters at about one token per character. Per-block `+4` and per-role `+4` overhead are unchanged, and empty content (a tombstone) prices at 0. When a token meter is injected the Host prefers `ctx.tokenMeter.measure()` node pricing, with the local estimate as the fallback; all figures remain heuristic estimates.
 
-Recall pointers, audit-ledger fields, the local-compaction contract, token-estimate details, the restore capability boundary, and behavior limits are documented in [docs/DETAIL.md](docs/DETAIL.md) / [中文版](docs/DETAIL.zh.md).
+Recall pointers, audit-ledger fields, the local-compaction contract, token-estimate details, the restore capability boundary, and behavior limits are documented in [docs/DETAIL.md](docs/DETAIL.md) / [中文版](docs/DETAIL.zh.md). Transcript sync — match keys, assistant turn gating, tool `callId` release, the settings record channel and the DSH evidence line numbers — is documented in [docs/transcript-sync.md](docs/transcript-sync.md).
 
-**中文说明：** 删除是只追加的表面替换；更早步骤立即生效，其余排队到下一个 `agent/request`，ack 保证不重放。token 估算：ASCII 按 4 字符 ≈ 1 token（与 `dsh-token-meter` 一致），中日韩/全角字符约 1 字符 1 token，有 token-meter 时优先其节点定价；台账按批次号聚合成一行。召回指针、台账字段、压缩契约、token 估算、恢复能力边界与行为限制详见 DETAIL 文档。
+**中文说明：** 删除是只追加的表面替换；更早步骤立即生效，其余排队到下一个 `agent/request`，ack 保证不重放。token 估算：ASCII 按 4 字符 ≈ 1 token（与 `dsh-token-meter` 一致），中日韩/全角字符约 1 字符 1 token，有 token-meter 时优先其节点定价；台账按批次号聚合成一行。召回指针、台账字段、压缩契约、token 估算、恢复能力边界与行为限制详见 DETAIL 文档；转录同步的匹配键、整轮门控、callId 释放与 settings 记录通道详见 `docs/transcript-sync.md`。
 
 ## Changelog
 
+- `1.9.0` — **Transcript sync**: the chat transcript now follows the model surface — deleted rows, tombstones (the old empty context row) and in-place-restore duplicates are hidden, and restores bring them back where they belong. On by default; `syncTranscript: false` in the patch config returns to the `1.8.1` transcript. Assistant rows are hidden only when a whole turn is gone (claiming one alone folds the turn into an empty "worked for Xs" row); tool groups are hidden by `callId` and released again on restore, so exactly one row returns. The switch reaches the client as an append-only `plugin:context-manager/settings` record (idempotent, one per value, legacy `plugin:message-manager/settings` still read). Shared logic lives in a `core.js` region mirrored byte-for-byte into `client.js` behind a drift guard; fixed stale test import paths and added the README/CHANGELOG version guard alignment. No dependency, bundle-id or session-log change.
 - `1.8.1` — Fix: the published `1.8.0` tarball still registered the client half as `dsh-context-manager`; the DSH web client keys client bundles by the full package name, so the title-bar entry would not appear. `1.8.1` registers the scoped name. `1.8.0` stays on npm but is deprecated — install `1.8.1`. Tooling: two new guards check that the README `Version` line and a `## <version>` CHANGELOG section match `package.json` (76 tests). No other change.
 - `1.8.0` — Package renamed to the scoped `@xian-yu-zhao/dsh-context-manager` (published with `access: public`); the unscoped `dsh-context-manager` is deprecated in favour of it. Install target change only: bundle id `include:context-manager` and the session log format are untouched, so upgrading is remove + install, not a data migration. Docs: install targets, boundaries and maintainer notes follow the scope; the plugin-detail copy (zh/en) matches the CJK-aware estimate; a consistency test now pins the bundle patch name and the client module-loader id to the `package.json` name. No runtime change. *The npm tarball of 1.8.0 shipped with the unscoped client id — see 1.8.1.*
 - `1.7.4` — Patch: the dialog's estimate hints (zh + en) now describe the CJK-aware pricing instead of claiming CJK/JSON are underpriced. No functional change.

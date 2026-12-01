@@ -14,13 +14,433 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'context-manager'
-    const SURFACE_TYPES = new Set([
-      'system/message',
-      'developer/message',
-      'user/message',
-      'assistant/message',
-      'tool/result',
-    ])
+
+// #region shared:hidden-transcript
+// Everything between these markers is copied byte for byte into the client
+// bundle (client.js), which is a classic script and cannot import this module.
+// Keep the region free of `export`, imports, and any dependency outside it: the
+// drift guard in test/shared.test.mjs compares both copies literally.
+
+/** Surface event types that participate in the model-visible surface. */
+const SURFACE_TYPES = new Set([
+  'system/message',
+  'developer/message',
+  'user/message',
+  'assistant/message',
+  'tool/result',
+])
+
+/** Source kind this plugin writes for its invisible tombstones. */
+const TOMBSTONE_KIND = 'context-manager'
+/** Source kinds older releases wrote; their tombstones stay restorable. */
+const LEGACY_TOMBSTONE_KINDS = Object.freeze(['message-manager'])
+
+/** Whether one message source kind belongs to this plugin, current or legacy. */
+function isTombstoneKind(kind) {
+  return kind === TOMBSTONE_KIND || LEGACY_TOMBSTONE_KINDS.includes(kind)
+}
+
+/** Whether one event is an empty context-manager tombstone, current or legacy kind. */
+function isTombstone(event) {
+  return event !== undefined
+    && event !== null
+    && event.type === 'developer/message'
+    && Array.isArray(event.data?.message?.content)
+    && event.data.message.content.length === 0
+    && isTombstoneKind(event.data?.message?.source?.kind)
+    && event.surfaceOp !== null
+    && typeof event.surfaceOp === 'object'
+    && event.surfaceOp.op === 'replace'
+}
+
+/** Parse a `restored-assistant-<tombstoneSeq>-…` marker id back to its tombstone seq. */
+function parseRestoredTombstoneId(id) {
+  if (typeof id !== 'string' || !id.startsWith('restored-assistant-')) return undefined
+  const rest = id.slice('restored-assistant-'.length)
+  const dash = rest.indexOf('-')
+  if (dash <= 0) return undefined
+  const seq = Number(rest.slice(0, dash))
+  return Number.isSafeInteger(seq) ? seq : undefined
+}
+
+/** Fold raw log events into the current surface sequence list. */
+function foldSurface(events) {
+  const nodes = []
+  const bySeq = new Map()
+  let uncertain = false
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue
+    if (!Number.isSafeInteger(event.seq)) continue // a log object without a seq cannot be indexed
+    bySeq.set(event.seq, event)
+    if (!SURFACE_TYPES.has(event.type)) continue
+    const op = event.surfaceOp
+    if (op === undefined) continue
+    if (op === 'append') {
+      nodes.push(event.seq)
+      continue
+    }
+    if (op !== null && typeof op === 'object' && op.op === 'replace') {
+      const start = nodes.indexOf(op.startSeq)
+      const end = nodes.indexOf(op.endSeq)
+      if (start >= 0 && end >= start) nodes.splice(start, end - start + 1, event.seq)
+      else uncertain = true
+    }
+  }
+  return { nodes, bySeq, uncertain }
+}
+
+/** Message UUID carried by one event, or undefined when the event has none. */
+function messageIdOf(event) {
+  if (event === null || typeof event !== 'object') return undefined
+  const raw = event.type === 'user/message' ? event.data?.id : event.data?.message?.id
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined
+}
+
+/** Tool-call id carried by one event, or undefined when the event has none. */
+function callIdOf(event) {
+  if (event === null || typeof event !== 'object') return undefined
+  let raw
+  if (event.type === 'tool/call') {
+    raw = event.data?.callId
+  } else if (event.type === 'tool/result') {
+    raw = event.data?.message?.source?.callId ?? event.data?.message?.toolCallId
+  } else if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') {
+    raw = event.data?.rootCallId
+  }
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined
+}
+
+/**
+ * Compute the transcript rows the Chat view must hide to mirror the surface.
+ *
+ * The Chat transcript renders append-origin events only, so a surface
+ * replacement (the plugin's tombstone) is invisible to it: deleted rows keep
+ * rendering, and the tombstone itself renders as an empty context line (the
+ * developer message definition has no append-only filter). This helper turns
+ * one session window into the exact sets the client needs: message UUIDs
+ * (`ids`) and tool call ids (`callIds`).
+ *
+ * Rules, all derived from the same log:
+ * - every tombstone is hidden, wherever it sits and whether or not it still
+ *   owns its surface slot;
+ * - a developer restore copy is hidden too: restore writes an in-place
+ *   replacement that the host renders as a second context row;
+ * - the originals a tombstone still shadows are resolved through
+ *   `sourceEventSeqs` (chained, cycle-safe, depth-capped);
+ * - assistant rows are hidden only when every assistant of their turn is
+ *   shadowed and that turn's start is inside the window: a partial deletion
+ *   keeps the assistant visible on purpose, so the transcript never shows half
+ *   a turn;
+ * - tool call ids stay hidden only while the tombstone that owns them sits on
+ *   the surface and no assistant restore copy released the group; the replayed
+ *   lifecycle reuses the same callId, so claiming it would hide the replay.
+ *
+ * Pure: never throws on malformed input, never mutates it, and never reads
+ * plugin settings.
+ * @param input - session window: bare events or {type:'event'|'transient',event}.
+ * @param options - { maxChainDepth } cap for sourceEventSeqs walks (default 8).
+ * @returns hidden sets plus the diagnostics the Host and the tests need.
+ */
+function hiddenTranscriptEntries(input, options = {}) {
+  const maxChainDepth = Number.isSafeInteger(options?.maxChainDepth) && options.maxChainDepth >= 0
+    ? options.maxChainDepth
+    : 8
+  const events = []
+  if (Array.isArray(input)) {
+    for (const raw of input) {
+      if (raw === null || typeof raw !== 'object') continue
+      // Transient rows never become log events; wrappers are unwrapped so a
+      // client can pass its window entries unchanged.
+      const event = raw.type === 'transient' ? null : (raw.event ?? raw)
+      if (event === null || typeof event !== 'object') continue
+      if (!Number.isSafeInteger(event.seq)) continue
+      events.push(event)
+    }
+  }
+
+  const folded = foldSurface(events)
+  const nodes = folded.nodes
+  const bySeq = folded.bySeq
+  const nodeSet = new Set(nodes)
+  const nodeEvents = []
+  for (const seq of nodes) {
+    const event = bySeq.get(seq)
+    if (event !== undefined) nodeEvents.push(event)
+  }
+  let uncertain = folded.uncertain === true
+
+  const tombstones = events.filter(isTombstone)
+  const tombstoneSeqSet = new Set()
+  const tombstoneSeqs = []
+  for (const tombstone of tombstones) {
+    tombstoneSeqSet.add(tombstone.seq)
+    tombstoneSeqs.push(tombstone.seq)
+  }
+
+  // Restore evidence per tombstone: an assistant copy at the tail names its
+  // tombstone in the message id; an in-place restore replaces the tombstone
+  // node itself and names it in sourceEventSeqs.
+  const restoredByCopy = new Set()
+  const restoredInPlace = new Set()
+  const replaySeqs = []
+  for (const event of nodeEvents) {
+    if (event.type === 'assistant/message') {
+      const seq = parseRestoredTombstoneId(event.data?.message?.id)
+      if (seq !== undefined) {
+        restoredByCopy.add(seq)
+        replaySeqs.push(event.seq)
+      }
+      continue
+    }
+    if (event.type !== 'user/message' && event.type !== 'developer/message') continue
+    if (isTombstone(event)) continue
+    const op = event.surfaceOp
+    if (op === null || typeof op !== 'object' || op.op !== 'replace') continue
+    if (op.startSeq !== op.endSeq) continue
+    const sources = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
+    if (tombstoneSeqSet.has(op.startSeq) && sources.includes(op.startSeq)) {
+      restoredInPlace.add(op.startSeq)
+    }
+  }
+
+  // In-place developer restore copies render forever (no append filter), so
+  // they are hidden on their own, independently of any surface state.
+  const devRestoreCopies = []
+  for (const event of events) {
+    if (event.type !== 'developer/message' || isTombstone(event)) continue
+    const op = event.surfaceOp
+    if (op === null || typeof op !== 'object' || op.op !== 'replace') continue
+    if (op.startSeq !== op.endSeq) continue
+    const sources = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
+    if (sources.some((seq) => tombstoneSeqSet.has(seq))) devRestoreCopies.push(event)
+  }
+
+  const restoredTombstoneSeqs = []
+  for (const seq of restoredByCopy) restoredTombstoneSeqs.push(seq)
+  for (const seq of restoredInPlace) {
+    if (!restoredByCopy.has(seq)) restoredTombstoneSeqs.push(seq)
+  }
+  const isRestored = (seq) => restoredByCopy.has(seq) || restoredInPlace.has(seq)
+
+  const shadowedUuids = new Map() // uuid -> shadowed row seq
+  const candidateAssistants = new Map() // uuid -> { seq, turn, tombstoneSeq }
+  const candidateCallIds = new Map() // callId -> { tombstoneSeqs: Set, toolSeqs: [] }
+  const missingSeqs = []
+  const degradedTombstoneSeqs = []
+  const detachedTombstoneSeqs = []
+
+  const classify = (target, tombstoneSeq) => {
+    if (target.type === 'user/message' || target.type === 'developer/message') {
+      if (target.type === 'developer/message') {
+        const content = target.data?.message?.content
+        const empty = !Array.isArray(content) || content.length === 0
+        // An empty developer row that is not one of our tombstones is host
+        // context with nothing to hide; never claim it.
+        if (empty && !isTombstone(target)) return
+      }
+      const id = messageIdOf(target)
+      if (id !== undefined) shadowedUuids.set(id, target.seq)
+      return
+    }
+    if (target.type === 'assistant/message') {
+      const id = messageIdOf(target)
+      if (id === undefined) return
+      const turn = Number.isSafeInteger(target.data?.turn) ? target.data.turn : undefined
+      candidateAssistants.set(id, { seq: target.seq, turn, tombstoneSeq })
+      // Scan the blocks here rather than reusing a helper defined below this
+      // region: the region is copied into the classic-script client and must
+      // not reach outside itself.
+      const content = target.data?.message?.content
+      if (!Array.isArray(content)) return
+      for (const block of content) {
+        if (block === null || typeof block !== 'object') continue
+        if (block.type !== 'tool-call' || typeof block.id !== 'string' || block.id.length === 0) continue
+        const callEntry = candidateCallIds.get(block.id)
+        if (callEntry === undefined) {
+          candidateCallIds.set(block.id, { tombstoneSeqs: new Set([tombstoneSeq]), toolSeqs: [] })
+        } else {
+          callEntry.tombstoneSeqs.add(tombstoneSeq)
+        }
+      }
+      return
+    }
+    if (target.type === 'tool/result') {
+      const callId = callIdOf(target)
+      if (callId === undefined) return
+      const existing = candidateCallIds.get(callId)
+      if (existing !== undefined) {
+        existing.tombstoneSeqs.add(tombstoneSeq)
+        existing.toolSeqs.push(target.seq)
+        return
+      }
+      candidateCallIds.set(callId, { tombstoneSeqs: new Set([tombstoneSeq]), toolSeqs: [target.seq] })
+    }
+  }
+
+  for (const tombstone of tombstones) {
+    const seq = tombstone.seq
+    const onSurface = nodeSet.has(seq)
+    if (!onSurface && isRestored(seq)) continue // released by a restore
+    // Not on the surface and not restored: an outer replacement (compaction)
+    // swallowed the tombstone. The deletion still stands, so its targets stay
+    // hidden and the tombstone joins the hidden set like any other.
+    if (!onSurface) detachedTombstoneSeqs.push(seq)
+    const targets = Array.isArray(tombstone.sourceEventSeqs) ? tombstone.sourceEventSeqs : []
+    const usable = targets.filter((target) => Number.isSafeInteger(target))
+    if (usable.length === 0) {
+      // No usable pointers: hide the tombstone itself and guess nothing.
+      degradedTombstoneSeqs.push(seq)
+      continue
+    }
+    const visited = new Set()
+    const walk = (fromSeq, depth) => {
+      if (!Number.isSafeInteger(fromSeq)) return
+      if (visited.has(fromSeq)) return
+      if (depth > maxChainDepth) {
+        uncertain = true
+        return
+      }
+      visited.add(fromSeq)
+      const target = bySeq.get(fromSeq)
+      if (target === undefined) {
+        missingSeqs.push(fromSeq)
+        return
+      }
+      const op = target.surfaceOp
+      if (op === undefined) return // not a surface row: nothing to shadow
+      if (op === 'append') {
+        classify(target, seq)
+        return
+      }
+      if (op !== null && typeof op === 'object' && op.op === 'replace') {
+        // Chained deletion: follow the replacement's own sources (restore
+        // copies, older tombstones, compaction nodes).
+        const sources = Array.isArray(target.sourceEventSeqs) ? target.sourceEventSeqs : []
+        for (const source of sources) walk(source, depth + 1)
+      }
+    }
+    for (const target of usable) walk(target, 0)
+  }
+
+  // Per-turn gate: an assistant row is only claimed when the whole turn's
+  // append-origin assistant rows are shadowed and the turn start is in the
+  // window. A truncated window (turn/start missing) keeps everything visible.
+  const assistantsByTurn = new Map()
+  const startedTurns = new Set()
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      const turn = event.data?.turn
+      if (Number.isSafeInteger(turn)) startedTurns.add(turn)
+      continue
+    }
+    if (event.type !== 'assistant/message' || event.surfaceOp !== 'append') continue
+    // Assistant restore copies are visible by design: they must not count as an
+    // unshadowed assistant of their turn, or restoring would block hiding the
+    // original it re-materialises.
+    if (parseRestoredTombstoneId(event.data?.message?.id) !== undefined) continue
+    const turn = event.data?.turn
+    if (!Number.isSafeInteger(turn)) continue
+    const id = messageIdOf(event)
+    if (id === undefined) continue
+    const list = assistantsByTurn.get(turn) ?? []
+    list.push(id)
+    assistantsByTurn.set(turn, list)
+  }
+
+  const candidatesByTurn = new Map()
+  const gatedAssistantSeqs = []
+  for (const [id, info] of candidateAssistants) {
+    if (info.turn === undefined) {
+      gatedAssistantSeqs.push(info.seq)
+      continue
+    }
+    const list = candidatesByTurn.get(info.turn) ?? []
+    list.push([id, info])
+    candidatesByTurn.set(info.turn, list)
+  }
+  const hiddenAssistants = new Map() // uuid -> { seq }
+  for (const [turn, candidates] of candidatesByTurn) {
+    const inventory = assistantsByTurn.get(turn) ?? []
+    const covered = inventory.every((id) => candidateAssistants.has(id))
+    if (startedTurns.has(turn) && covered) {
+      for (const [id, info] of candidates) hiddenAssistants.set(id, { seq: info.seq })
+    } else {
+      for (const [, info] of candidates) gatedAssistantSeqs.push(info.seq)
+    }
+  }
+
+  // Call ids are released together with a restored group: the replay reuses
+  // the same callId, so claiming it would hide the replayed tool row too.
+  const releasedCallIds = []
+  const finalCallIds = []
+  for (const [callId, info] of candidateCallIds) {
+    let active = false
+    for (const ts of info.tombstoneSeqs) {
+      if (!restoredByCopy.has(ts)) { active = true; break }
+    }
+    if (!active) {
+      releasedCallIds.push(callId)
+      continue
+    }
+    finalCallIds.push(callId)
+  }
+
+  const keyBySeq = new Map()
+  const pushKey = (entry) => {
+    const key = `${entry.seq}:${entry.kind}`
+    if (!keyBySeq.has(key)) keyBySeq.set(key, entry)
+  }
+  for (const tombstone of tombstones) pushKey({ seq: tombstone.seq, kind: 'tombstone', id: messageIdOf(tombstone) })
+  for (const event of devRestoreCopies) pushKey({ seq: event.seq, kind: 'dev-restore-copy', id: messageIdOf(event) })
+  for (const [id, seq] of shadowedUuids) pushKey({ seq, kind: 'shadowed', id })
+  for (const [id, info] of hiddenAssistants) pushKey({ seq: info.seq, kind: 'assistant', id })
+  for (const callId of finalCallIds) {
+    for (const seq of candidateCallIds.get(callId).toolSeqs) pushKey({ seq, kind: 'shadowed', callId })
+  }
+  const keys = [...keyBySeq.values()].sort((a, b) => (a.seq - b.seq) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0))
+  for (const entry of keys) {
+    if (entry.id === undefined) delete entry.id
+  }
+
+  const ids = []
+  for (const tombstone of tombstones) {
+    const id = messageIdOf(tombstone)
+    if (id !== undefined) ids.push(id)
+  }
+  for (const event of devRestoreCopies) {
+    const id = messageIdOf(event)
+    if (id !== undefined) ids.push(id)
+  }
+  for (const id of shadowedUuids.keys()) ids.push(id)
+  for (const id of hiddenAssistants.keys()) ids.push(id)
+
+  const seqs = []
+  for (const seq of shadowedUuids.values()) seqs.push(seq)
+  for (const seq of tombstoneSeqs) seqs.push(seq)
+  for (const event of devRestoreCopies) seqs.push(event.seq)
+  for (const info of hiddenAssistants.values()) seqs.push(info.seq)
+
+  const sortedNumbers = (values) => [...new Set(values)].sort((a, b) => a - b)
+  return {
+    ids: [...new Set(ids)].sort(),
+    callIds: [...new Set(finalCallIds)].sort(),
+    seqs: sortedNumbers(seqs),
+    keys,
+    shadowedSeqs: sortedNumbers([...shadowedUuids.values()]),
+    tombstoneSeqs: sortedNumbers(tombstoneSeqs),
+    devRestoreCopySeqs: sortedNumbers(devRestoreCopies.map((event) => event.seq)),
+    restoredTombstoneSeqs: sortedNumbers(restoredTombstoneSeqs),
+    replaySeqs: sortedNumbers(replaySeqs),
+    missingSeqs: sortedNumbers(missingSeqs),
+    degradedTombstoneSeqs: sortedNumbers(degradedTombstoneSeqs),
+    detachedTombstoneSeqs: sortedNumbers(detachedTombstoneSeqs),
+    gatedAssistantSeqs: sortedNumbers(gatedAssistantSeqs),
+    releasedCallIds: [...new Set(releasedCallIds)].sort(),
+    uncertain,
+  }
+}
+// #endregion shared:hidden-transcript
+
     const EMPTY_WINDOW = Object.freeze({
       entries: [],
       hasMore: false,
@@ -466,34 +886,6 @@ window.__ModuleLoader__.load({
       return tokens + 4
     }
 
-    /** Source kinds this plugin writes for tombstones: current, then older releases. */
-    const TOMBSTONE_KINDS = ['context-manager', 'message-manager']
-
-    function isTombstoneKind(kind) {
-      return TOMBSTONE_KINDS.includes(kind)
-    }
-
-    function isTombstoneEvent(event) {
-      return event !== undefined
-        && event !== null
-        && event.type === 'developer/message'
-        && Array.isArray(event.data?.message?.content)
-        && event.data.message.content.length === 0
-        && isTombstoneKind(event.data?.message?.source?.kind)
-        && event.surfaceOp !== null
-        && typeof event.surfaceOp === 'object'
-        && event.surfaceOp.op === 'replace'
-    }
-
-    function parseRestoredTombstoneId(id) {
-      if (typeof id !== 'string' || !id.startsWith('restored-assistant-')) return undefined
-      const rest = id.slice('restored-assistant-'.length)
-      const dash = rest.indexOf('-')
-      if (dash <= 0) return undefined
-      const seq = Number(rest.slice(0, dash))
-      return Number.isSafeInteger(seq) ? seq : undefined
-    }
-
     function foldEntries(entries) {
       const seqs = []
       const bySeq = new Map()
@@ -515,7 +907,7 @@ window.__ModuleLoader__.load({
           const end = seqs.indexOf(op.endSeq)
           if (start < 0 || end < start) continue
           const removed = seqs.slice(start, end + 1)
-          if (isTombstoneEvent(event)) {
+          if (isTombstone(event)) {
             groups.push({
               tombstoneSeq: event.seq,
               targetSeqs: removed,
@@ -1416,8 +1808,312 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Definition kind of the transcript-hiding exclusive claim; registry kinds are global. */
+    const TRANSCRIPT_HIDE_KIND = 'context-manager-transcript-hide'
+
+    /**
+     * Plugin record types that mirror the Host `syncTranscript` switch into the
+     * session log: the current name and the pre-rename legacy one.
+     */
+    const TRANSCRIPT_SETTINGS_TYPES = new Set(['plugin:context-manager/settings', 'plugin:message-manager/settings'])
+
+    /**
+     * Read the `syncTranscript` switch from one session window.
+     *
+     * The Host mirrors its patch config into an append-only plugin record, so
+     * the client has no other channel to learn the switch. The newest record
+     * carrying a boolean `syncTranscript` wins; legacy record names stay
+     * readable; no record (or only malformed ones) means the default: on.
+     * @param entries - session window entries, durable and transient alike.
+     * @returns whether deleted rows should also disappear from the transcript.
+     */
+    function readTranscriptSettings(entries) {
+      let enabled = true
+      let latestSeq = -1
+      if (!Array.isArray(entries)) return enabled
+      for (const entry of entries) {
+        if (entry === null || typeof entry !== 'object' || entry.type === 'transient') continue
+        const event = entry.event
+        if (event === null || typeof event !== 'object') continue
+        if (!TRANSCRIPT_SETTINGS_TYPES.has(event.type)) continue
+        const seq = event.seq
+        const value = event.data?.syncTranscript
+        // A malformed record changes nothing: only the owner validates the
+        // payload, and guessing would let the two halves disagree.
+        if (!Number.isSafeInteger(seq) || typeof value !== 'boolean') continue
+        if (seq < latestSeq) continue
+        latestSeq = seq
+        enabled = value
+      }
+      return enabled
+    }
+
+    /**
+     * Map one conversation event to the identity the transcript must hide.
+     * O(1), allocation-free, and never throws: it runs on every assembly pass.
+     * @param event - durable or transient conversation event.
+     * @param ids - message UUIDs to hide.
+     * @param callIds - tool-call ids to hide.
+     * @returns the business identity to claim, or undefined when unrelated.
+     */
+    function transcriptHideKey(event, ids, callIds) {
+      if (event === null || typeof event !== 'object') return undefined
+      const type = event.type
+      if (type === 'tool/call' || type === 'tool/result'
+        || type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch') {
+        const callId = callIdOf(event)
+        return callId !== undefined && callIds.has(callId) ? callId : undefined
+      }
+      if (type !== 'user/message' && type !== 'developer/message' && type !== 'assistant/message') return undefined
+      const id = messageIdOf(event)
+      return id !== undefined && ids.has(id) ? id : undefined
+    }
+
+    /**
+     * Build the exclusive Definition that claims one immutable hidden set.
+     *
+     * `buildViewNode` returns null, so a claimed event renders no row at all;
+     * `start` and `update` carry a trivial state because the hidden set, not the
+     * event stream, owns the decision.
+     * @param ids - message UUIDs to hide.
+     * @param callIds - tool-call ids to hide.
+     */
+    function createTranscriptHideDefinition(ids, callIds) {
+      return {
+        kind: TRANSCRIPT_HIDE_KIND,
+        target: 'chat',
+        match(event) {
+          try {
+            const id = transcriptHideKey(event, ids, callIds)
+            return id === undefined ? null : { id, role: 'start', exclusive: true }
+          } catch (_error) {
+            // A Definition that throws during dispatch would break the whole
+            // conversation; hiding nothing is the safe failure.
+            return null
+          }
+        },
+        start() { return true },
+        update() { return true },
+        buildViewNode() { return null },
+      }
+    }
+
+    /**
+     * Mount the resident child plugin that mirrors the surface into the transcript.
+     *
+     * It runs outside the dialog: one exclusive Definition follows the active
+     * session window, re-registers only when the hidden signature changes, and
+     * is disposed when the switch is off or nothing is hidden. `sessions` is
+     * inherited from the parent plugin, while uiConversation and uiSession are
+     * injected here so a missing service only disables this feature.
+     */
+    function transcriptHidePlugin() {
+      return {
+        name: 'context-manager:transcript-hide',
+        inject: ['uiConversation', 'uiSession'],
+        apply(inner) {
+          inner.effect(() => {
+            const warn = (message) => {
+              inner.logger?.warn?.(`context-manager: ${message}`)
+            }
+            let disposed = false
+            let binding
+            let unsubscribeBinding
+            let unsubscribeList
+            let unsubscribeCurrent
+            let disposeDefinition
+            let appliedSignature = ''
+            let signature = ''
+            let hiddenIds = new Set()
+            let hiddenCallIds = new Set()
+            let flushScheduled = false
+            // Durable entries cached across appends: the shared helper still
+            // folds the whole window (the turn gate and the chain walk need
+            // it), but an append never re-materializes the concatenated window.
+            let cachedEvents = []
+            let cachedRevision = -1
+
+            const durableEvents = (window) => {
+              const change = window.change
+              if (window.revision === cachedRevision + 1 && change !== undefined && change !== null
+                && change.kind === 'append' && Array.isArray(change.entries)) {
+                for (const entry of change.entries) {
+                  if (entry === null || typeof entry !== 'object' || entry.type === 'transient') continue
+                  const event = entry.event
+                  if (event === null || typeof event !== 'object' || !Number.isSafeInteger(event.seq)) continue
+                  cachedEvents.push(event)
+                }
+                cachedRevision = window.revision
+                return cachedEvents
+              }
+              cachedEvents = []
+              const entries = Array.isArray(window.entries) ? window.entries : []
+              for (const entry of entries) {
+                if (entry === null || typeof entry !== 'object' || entry.type === 'transient') continue
+                const event = entry.event
+                if (event === null || typeof event !== 'object' || !Number.isSafeInteger(event.seq)) continue
+                cachedEvents.push(event)
+              }
+              cachedRevision = window.revision
+              return cachedEvents
+            }
+
+            /** Registration signature; the empty string means "nothing to hide". */
+            const signatureOf = () => {
+              if (hiddenIds.size === 0 && hiddenCallIds.size === 0) return ''
+              const ids = [...hiddenIds].sort().join('\u0000')
+              const callIds = [...hiddenCallIds].sort().join('\u0000')
+              return `${ids}|${callIds}`
+            }
+
+            const releaseDefinition = () => {
+              const previous = disposeDefinition
+              disposeDefinition = undefined
+              appliedSignature = ''
+              if (previous === undefined) return
+              try {
+                previous()
+              } catch (error) {
+                warn(`transcript hide dispose failed: ${error instanceof Error ? error.message : String(error)}`)
+              }
+            }
+
+            const flush = () => {
+              flushScheduled = false
+              if (disposed || signature === appliedSignature) return
+              const next = signature
+              releaseDefinition()
+              if (next === '') return
+              try {
+                disposeDefinition = inner.uiConversation.events.register(
+                  createTranscriptHideDefinition(hiddenIds, hiddenCallIds),
+                )
+                appliedSignature = next
+              } catch (error) {
+                // Another plugin already owns the kind or the target: hide
+                // nothing, warn once per signature, and keep the main plugin
+                // alive. Recording the signature avoids a retry on every
+                // window publish.
+                appliedSignature = next
+                warn(`transcript hide unavailable: ${error instanceof Error ? error.message : String(error)}`)
+              }
+            }
+
+            const scheduleSync = () => {
+              if (flushScheduled || disposed) return
+              flushScheduled = true
+              queueMicrotask(flush)
+            }
+
+            const refold = (window) => {
+              if (disposed) return
+              let enabled = true
+              let folded = { ids: [], callIds: [] }
+              try {
+                const entries = Array.isArray(window.entries) ? window.entries : []
+                enabled = readTranscriptSettings(entries)
+                if (enabled) folded = hiddenTranscriptEntries(durableEvents(window))
+              } catch (error) {
+                warn(`transcript hide fold failed: ${error instanceof Error ? error.message : String(error)}`)
+                return
+              }
+              hiddenIds = new Set(folded.ids)
+              hiddenCallIds = new Set(folded.callIds)
+              signature = signatureOf()
+              scheduleSync()
+            }
+
+            const releaseBinding = () => {
+              if (unsubscribeBinding !== undefined) {
+                try { unsubscribeBinding() } catch (_error) { /* already released */ }
+              }
+              unsubscribeBinding = undefined
+              binding = undefined
+              cachedEvents = []
+              cachedRevision = -1
+              hiddenIds = new Set()
+              hiddenCallIds = new Set()
+              signature = ''
+              scheduleSync()
+            }
+
+            const holdBinding = (next) => {
+              binding = next
+              cachedEvents = []
+              cachedRevision = -1
+              const source = next.eventSource
+              unsubscribeBinding = source.subscribe(() => {
+                if (disposed || binding !== next) return
+                try {
+                  refold(source.getSnapshot())
+                } catch (error) {
+                  warn(`transcript hide window failed: ${error instanceof Error ? error.message : String(error)}`)
+                }
+              })
+              refold(source.getSnapshot())
+            }
+
+            const readActiveSessionId = () => {
+              const source = inner.uiSession?.adapter?.current
+              if (source === undefined || source === null) return undefined
+              const snapshot = typeof source.getSnapshot === 'function' ? source.getSnapshot() : source.value
+              const key = snapshot?.key
+              return typeof key === 'string' && key.length > 0 ? key : undefined
+            }
+
+            /**
+             * Follow the active session only: the chat renders one session at a
+             * time, so a fork child restores its own rows as soon as it becomes
+             * active. Binding identity comparison covers generation swaps.
+             */
+            const reconcile = () => {
+              if (disposed) return
+              let next
+              try {
+                const sessionId = readActiveSessionId()
+                next = sessionId === undefined ? undefined : inner.sessions.binding(sessionId)
+              } catch (_error) {
+                // A generation that ends between the read and the resolve
+                // simply leaves nothing to watch; the next publish retries.
+                next = undefined
+              }
+              if (next === binding) return
+              releaseBinding()
+              if (next !== undefined) holdBinding(next)
+            }
+
+            try {
+              unsubscribeCurrent = inner.uiSession.adapter.current.subscribe(reconcile)
+            } catch (error) {
+              warn(`transcript hide cannot follow the active session: ${error instanceof Error ? error.message : String(error)}`)
+            }
+            try {
+              unsubscribeList = inner.sessions.list.subscribe(reconcile)
+            } catch (error) {
+              warn(`transcript hide cannot follow the session list: ${error instanceof Error ? error.message : String(error)}`)
+            }
+            reconcile()
+
+            return () => {
+              disposed = true
+              if (unsubscribeCurrent !== undefined) {
+                try { unsubscribeCurrent() } catch (_error) { /* already released */ }
+              }
+              if (unsubscribeList !== undefined) {
+                try { unsubscribeList() } catch (_error) { /* already released */ }
+              }
+              unsubscribeCurrent = undefined
+              unsubscribeList = undefined
+              releaseBinding()
+              releaseDefinition()
+            }
+          }, 'context-manager: transcript hiding')
+        },
+      }
+    }
+
     return {
-      inject: ['slots', 'sessions', 'locale', 'remote', 'remote.commands'],
+      inject: ['slots', 'sessions', 'locale', 'remote', 'remote.commands', 'uiConversation'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'context-manager: locale dictionaries')
         const t = ctx.locale.bind(NS)
@@ -1446,6 +2142,9 @@ window.__ModuleLoader__.load({
           },
           ManagerOverlay,
         ))
+
+        // Resident: the transcript mirror must work without opening the dialog.
+        ctx.plugin(transcriptHidePlugin())
       },
     }
   },

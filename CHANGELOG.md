@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.9.0
+
+- 新增（转录同步 / transcript sync）：删除、整轮删除、`clean` 与 `compact` 之后，被移出模型上下文的行也**从聊天转录里隐藏**，不再出现「删了还在眼前」。隐藏只作用于客户端渲染，会话日志、模型 surface、墓碑、持久队列、ack、台账与 `compact` 语义一行未改；默认开启。机制是对 `ctx.uiConversation.events.register` 注册一个常驻的 `exclusive` Definition（target `chat`，`buildViewNode: () => null`），按**消息 UUID / 工具 callId** 匹配——`match(event)` 既无 sessionId 也无 Context，Definition 注册表全局唯一，所以绝不能按 seq 匹配。
+- 修复（瑕疵）：墓碑（`replace`-origin 空 `developer/message`）恒被渲染成一行空的上下文行；现在 Transcript sync 恒隐藏本插件墓碑（含 legacy `kind: message-manager`），空行消失。原因在渲染层：`developerMessageDefinition.match` 只看 `type === 'developer/message'`，没有 append 过滤。
+- 修复（瑕疵）：恢复 developer 上下文消息后，原位置同时出现「原始行 + 恢复副本」两行重复；现在恢复副本恒隐藏，原位置只剩一行。user 恢复副本本就不渲染（user 的 match 有 append 过滤），assistant 恢复副本是新 UUID 的末尾行，天然可见。Transcript sync 关闭时这些行为回到 1.8.x 现状。
+- 语义（assistant 整轮门控）：claim `assistant/message` 会把整行（节点键 `turn:step`）折叠成空壳「工作了 X 秒」，并让 turn-tail 的复制/反馈回退绑到更早的消息。因此只有当某个 turn 的**全部** append-origin assistant 消息都在隐藏集里，该轮 assistant 才隐藏；局部删除时该轮 assistant 全部保留可见——转录与 surface 有意不一致，但零 glitch。该轮 `turn/start` 不在窗口（截断）时保守跳过。
+- 语义（工具组 callId 释放）：工具行的节点键是 callId，`tool/call` / `tool/result` / ptc-dispatch 共享同一行，单独 claim result 会留下永远「运行中」的行，因此工具组按 `call + result` 成对认领。恢复工具组时末尾重放的 `tool/call` **复用原 callId**，所以来源墓碑被 assistant 恢复后 callId 会被释放，原始与重放事件折叠成一条工具行（显示重放结果）；`tool/result` 的 UUID 不进隐藏集。
+- 新增（settings 记录通道）：零依赖插件没有宿主 config → 客户端的官方通道，开关值改走会话日志 plugin 记录 `plugin:context-manager/settings`（`data = { syncTranscript: boolean }`，与 pending / ack / batch 同款，`appendPluginRecord` 免 open turn/step、只增不改）。宿主 `apply(ctx, config)` 新增第二参读取 patch 配置；`syncTranscriptEnabled(config)` 只有 `syncTranscript === false` 才关，缺省与非法值一律按开处理（非法值 warn）。写入侧 `ensureSettingsRecord` 先扫该会话最新一条本类型记录比对，值相同则不写，再加 per-ctx `Map<sessionId, boolean>` 缓存——跨重载、跨 `agent/created` 不重复打戳。客户端读最新一条（兼容 legacy `plugin:message-manager/settings`），无记录即默认开，`false` 则不注册 / 注销 Definition。改 patch 需宿主 entry 重载（`set_plugin` 禁用→启用）后重新打戳，客户端在下次 window append 时感知，无需刷新页面。
+- 重构（共享 region）：`isTombstone`、`foldSurface`、`messageIdOf`、`callIdOf`、`parseRestoredTombstoneId` 与新的隐藏集纯函数 `hiddenTranscriptEntries` 收进 `core.js` 的 `// #region shared:hidden-transcript`，`client.js` 逐字节内联同一 region（客户端 bundle 是经典 script，只解析模块表，不能 `import` / `require` core.js）。`index.js` 的手写 `isTombstone` 改为从 `core.js` 导入，删除本地重复定义。
+- 测试（漂移守卫）：新增 `test/shared.test.mjs` 逐字节比对两份 region 相等、每个共享函数恰好一份、`core.js` 导出表含 `hiddenTranscriptEntries`、`package.json` 的 `dsh.client.inject` 与 `client.js` 的 `apply` inject 含会话/会话 UI 服务；新增 `test/transcript.test.mjs` 覆盖墓碑恒隐藏、developer 恢复副本、被遮蔽原始行、assistant 整轮门控正反例、工具 callId 释放、链式下钻与 detached 墓碑。
+- 修复（测试）：`test/surface.test.mjs`、`test/core.test.mjs`、`test/batch.test.mjs` 的 `core.js` 导入路径仍是迁移前 C 盘绝对路径，直接报 `ERR_MODULE_NOT_FOUND`；改为 `new URL('../core.js', import.meta.url)`。`test/package.test.mjs` 的版本一致性守卫（README `Version` 行 / CHANGELOG `## <version>` 小节 / `package.json` 版本）随 1.9.0 同步。
+- 文档：README 新增 Transcript sync 小节（默认开、`syncTranscript` patch 示例、隐藏范围、恢复行为、残余限制、与模型 surface 的关系）；新增 `docs/transcript-sync.md` 设计说明（机制、决策与 DSH 0.2.2-rc.5 证据行号）。
+- 兼容：不引入任何运行时依赖，`package.json` 的 `dependencies` 仍为空；bundle id `include:context-manager` 与会话日志格式不变，旧墓碑（`kind: message-manager`）与旧排队记录（`plugin:message-manager/pending` / `ack`）照常识别，升级无需清理日志。Transcript sync 可整体关闭，关闭后除 settings 记录（一条 append-only plugin 记录）外与 1.8.1 行为一致。
+
 ## 1.8.1
 
 - 修复：1.8.0 的发布包里 `client.js` 的 `window.__ModuleLoader__.load({ id })` 仍是旧的无作用域名 `dsh-context-manager`，没跟上改名。DSH Web 客户端按**完整包名**登记客户端半区，所以装了 1.8.0 之后标题栏入口与弹窗不会出现；1.8.1 改为 `@xian-yu-zhao/dsh-context-manager`。
