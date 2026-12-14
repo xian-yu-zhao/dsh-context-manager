@@ -49,7 +49,14 @@ import {
 } from './core.js'
 
 /**
- * Load the Session core the Host itself runs on.
+ * Load the plugin-record helpers the Host itself runs on.
+ *
+ * DSH 0.3 (0.3.0-rc.x) moved `appendPluginRecord` / `pluginRecordOf` out of
+ * `@deepseek-ai/dsh-session` into `@deepseek-ai/dsh-session-store`; 0.2 hosts
+ * still export them from `dsh-session`. Resolve the store first, then fall back
+ * to the legacy module, and only accept a module that actually carries both
+ * helpers — 0.3's `dsh-session` resolves fine but no longer exports them, which
+ * is exactly the `pluginRecordOf is not a function` failure this guards against.
  *
  * A profile-linked plugin cannot resolve `@deepseek-ai/*` by bare name: its
  * realpath sits outside the profile, and the packaged desktop carries the core
@@ -59,15 +66,31 @@ import {
  * `process.argv[2]`, and importing the same file URL yields the same module
  * instance the Host itself uses, so Session private-field brand checks pass.
  */
-let sessionCore
-try {
-  sessionCore = await import('@deepseek-ai/dsh-session')
-} catch {
-  const runtimeDir = process.argv[2]
-  if (typeof runtimeDir !== 'string' || runtimeDir.length === 0) {
-    throw new Error('context-manager 无法加载 @deepseek-ai/dsh-session：裸导入失败，且当前进程不是携带运行时目录的桌面 Host。')
+async function tryImportCore(specifier) {
+  try {
+    return await import(specifier)
+  } catch {
+    /* not resolvable by bare name: fall through to the runtime directory */
   }
-  sessionCore = await import(pathToFileURL(join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-session', 'lib', 'index.js')).href)
+  const runtimeDir = process.argv[2]
+  if (typeof runtimeDir !== 'string' || runtimeDir.length === 0) return undefined
+  try {
+    return await import(pathToFileURL(join(runtimeDir, 'node_modules', ...specifier.split('/'), 'lib', 'index.js')).href)
+  } catch {
+    return undefined
+  }
+}
+
+let sessionCore
+for (const specifier of ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session']) {
+  const candidate = await tryImportCore(specifier)
+  if (candidate !== undefined && typeof candidate.appendPluginRecord === 'function' && typeof candidate.pluginRecordOf === 'function') {
+    sessionCore = candidate
+    break
+  }
+}
+if (sessionCore === undefined) {
+  throw new Error('context-manager 无法加载 plugin-record 助手（@deepseek-ai/dsh-session-store 或旧版 @deepseek-ai/dsh-session）：裸导入与运行时目录回退均失败。')
 }
 const { appendPluginRecord, pluginRecordOf } = sessionCore
 

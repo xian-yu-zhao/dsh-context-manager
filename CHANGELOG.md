@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.1
+
+- 修复（DSH 0.3 兼容 / `pluginRecordOf is not a function`）：DSH 0.3.0-rc.x 把 `appendPluginRecord` / `pluginRecordOf` 从 `@deepseek-ai/dsh-session` 迁到 `@deepseek-ai/dsh-session-store`；旧版 `dsh-session` 仍能解析但不再导出这两个函数，解构得到 `undefined`，宿主读写会话记录时抛 `pluginRecordOf is not a function`，整轮运行失败。现在按 `dsh-session-store` → 旧版 `dsh-session` 的顺序探测，且只接受同时带有这两个助手的模块；裸导入失败时仍以 `process.argv[2]` 锚定运行时目录、用同一 file URL 导入，保持 Session 私有字段 brand 校验成立。0.2 主机行为不变。
+- 兼容：无新增运行时依赖（`dependencies` 仍为空），不改 bundle id、客户端 loader id、会话日志格式、墓碑 / 持久队列 / ack / 台账语义，仅替换模块加载入口。
+- 测试：`node --test test/*.test.mjs` 全量 177 例通过。
+
 ## 1.11.0
 
 - 新增（user 消息即时恢复 / Rec3）：`restoreMessages` 在收集 `accepted` 后、入队前按日志格式能力分流——`user/message` 是**唯一**不需要开放 turn/step 的表面类型（格式的 step 事件类型不含 `user`：`@deepseek-ai/dsh-session-format-v3-to-v4/src/relationships.ts:8`，user 分支 `:322-326` 接受无 turn/step 坐标的消息），因此用户墓碑现在**空闲也能当场原位 replace 恢复**：墓碑离表、直接回到模型上下文，台账记 `result:'applied'`，不写 `pending`、不触发 `ensureAgentListener`。`developer/message`（含空墓碑）、`assistant` 副本与工具组在日志加载时按开放 turn/step 校验，**必须继续排队**到下一回合的请求步骤内重放；代码注释引用了上述格式证据，防止后来者顺手把它们也即时化写坏日志。`compact-checkpoint`（官方压缩引擎拥有的合成 user 消息）必须与其开放 compaction 一起重建，保持排队。

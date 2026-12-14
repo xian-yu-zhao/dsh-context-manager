@@ -4,7 +4,7 @@ A DSH (DeepSeek Harness) plugin that adds a **Context manager** entry to the ses
 
 *中文定位：在会话标题栏增加「上下文管理」入口，按条或按整轮移除模型上下文，之后还能恢复；原始会话日志、聊天记录与审计数据始终保留。*
 
-- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.11.0` · License: MIT
+- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.11.1` · License: MIT
 - Type: Cordis bundle (Host half + Web Client half), plain JavaScript, **no build step, no third-party dependencies**
 - Compatible with DSH `0.2.1-rc.2` and above (`0.2.2-rc.5` verified)
 
