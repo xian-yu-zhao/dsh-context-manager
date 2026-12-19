@@ -2,7 +2,7 @@
   "name": "@xian-yu-zhao/dsh-context-manager",
   "version": "1.12.0",
   "type": "module",
-  "description": "Manage a DSH session's model context: delete single messages or whole conversation turns (roll back to the start of any turn, drop noise), and restore them later, without touching the raw session log.",
+  "description": "把某一条消息或整整一轮对话从 DSH 会话的模型上下文里摘掉，原始日志不改，摘掉的还能放回去。Manage a DSH session's model context: delete single messages or whole turns, then restore them.",
   "license": "MIT",
   "author": "xian-yu-zhao",
   "keywords": [
@@ -48,6 +48,7 @@
     "icon.svg",
     "docs",
     "README.md",
+    "README.en.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
