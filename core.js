@@ -1717,7 +1717,7 @@ export function autoPlaceholderText(params = {}) {
  * and at least `minChars` code points long. Returns candidates only; the Host
  * appends the replacements inside the open step.
  * @param events - current surface events, oldest first.
- * @param options - { currentTurn, config, toolNames, pinnedCallIds }.
+ * @param options - { currentTurn, config, toolNames, pinnedCallIds, maxCandidates }.
  * @returns { targetMaxTurn, candidates }.
  */
 export function planAutoPrune(events, options = {}) {
@@ -1735,7 +1735,13 @@ export function planAutoPrune(events, options = {}) {
   const previewChars = Number.isSafeInteger(config.placeholderPreviewChars)
     ? config.placeholderPreviewChars
     : AUTO_PRUNE_DEFAULTS.placeholderPreviewChars
+  // A real pass writes one replacement per candidate inside a single request,
+  // so the Host bounds the batch; preview keeps the full plan.
+  const maxCandidates = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates > 0
+    ? options.maxCandidates
+    : Number.POSITIVE_INFINITY
   for (const event of events) {
+    if (result.candidates.length >= maxCandidates) break
     if (event === null || typeof event !== 'object' || event.type !== 'tool/result') continue
     const data = event.data
     const message = data?.message

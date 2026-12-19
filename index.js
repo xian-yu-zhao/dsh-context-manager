@@ -125,6 +125,8 @@ const AUTO_RECORD_TYPE = 'plugin:context-manager/auto'
 const AUTO_PIN_TYPE = 'plugin:context-manager/auto-pin'
 /** Per-session auto-prune override written by `/ctxmgr auto on|off`. */
 const AUTO_SETTING_TYPE = 'plugin:context-manager/auto-setting'
+/** Upper bound on placeholders written in one pass; the rest follow on later requests. */
+const AUTO_MAX_PER_PASS = 40
 /** Normalized `autoPrune` config per plugin ctx (set in apply). */
 const autoConfigs = new WeakMap()
 
@@ -696,7 +698,9 @@ async function restoreBatchTarget(ctx, agent, session, target) {
   const short = target.batchId.slice(0, 8)
   return {
     text: `撤销批次 ${short}（${target.op}）：${result.text}`,
-    note: '用户与上下文消息回到原位；助手内容与工具结果会追加到末尾（序号会变）。',
+    note: target.op === 'auto-prune'
+      ? '被自动清理的工具结果会原位恢复（占位符被原内容替换，序号会变、位置不变）。'
+      : '用户与上下文消息回到原位；助手内容与工具结果会追加到末尾（序号会变）。',
     batchId: target.batchId,
     count: restoreSeqs.length,
   }
@@ -725,15 +729,20 @@ async function undoAutoBatch(ctx, agent) {
 function planRestore(session, tombstoneSeq) {
   if (!session.surface.nodes.includes(tombstoneSeq)) throw new Error('该删除记录已不在当前表面，可能已被恢复。')
   const tombstone = session.eventAt(tombstoneSeq)
-  if (isAutoPlaceholder(tombstone)) {
-    const record = autoRecordsOf(session).find((entry) => entry.placeholderSeq === tombstoneSeq)
-    if (record === undefined) throw new Error('找不到该自动清理占位符对应的记录，无法恢复。')
+  // A real tool result may legitimately start with the placeholder prefix (for
+  // example when it echoes this plugin's own source). Only the bookkeeping
+  // record makes a surface node an auto placeholder; otherwise fall through to
+  // the normal tombstone check instead of failing later.
+  const autoRecord = isAutoPlaceholder(tombstone)
+    ? autoRecordsOf(session).find((entry) => entry.placeholderSeq === tombstoneSeq)
+    : undefined
+  if (autoRecord !== undefined) {
     const bySeq = new Map(session.snapshotEvents().map((event) => [event.seq, event]))
-    const original = bySeq.get(record.originalSeq)
+    const original = bySeq.get(autoRecord.originalSeq)
     if (original === undefined || original.type !== 'tool/result') {
       throw new Error('自动清理的原始工具结果已不在会话日志中，无法恢复。')
     }
-    return { kind: 'autoTool', placeholder: tombstone, original, record }
+    return { kind: 'autoTool', placeholder: tombstone, original, record: autoRecord }
   }
   if (!isTombstone(tombstone)) throw new Error('该序号不是本插件的删除记录。')
   const targets = tombstone.sourceEventSeqs
@@ -910,6 +919,7 @@ function autoPrunePass(ctx, agent, session, turn, step) {
       config: { ...base, enabled: true },
       toolNames: collectToolNames(session.snapshotEvents()),
       pinnedCallIds: autoPinnedCallIds(session),
+      maxCandidates: AUTO_MAX_PER_PASS,
     })
     if (plan.candidates.length === 0) return
     const batchId = randomUUID()
@@ -1038,7 +1048,7 @@ async function runAutoSubcommand(ctx, agent, parsed) {
       return { kind: 'success', text: setAutoEnabled(ctx, agent, next).text }
     }
     if (parsed.op === 'auto-undo') return { kind: 'success', text: (await undoAutoBatch(ctx, agent)).text }
-    return undefined
+    return { kind: 'error', text: '未知的自动清理子命令。' }
   } catch (error) {
     return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
   }

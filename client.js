@@ -1707,10 +1707,14 @@ function pendingRecallCards(input) {
         if (busy || autoBusy || autoBrief === undefined) return
         setAutoBusy(true)
         try {
-          await manager.executeCommand(sessionId, '/ctxmgr auto toggle')
+          const execution = await manager.executeCommand(sessionId, '/ctxmgr auto toggle')
+          const result = execution?.result !== undefined ? execution.result : execution
+          if (result !== undefined && result !== null && result.kind === 'error') {
+            setStatus({ kind: 'error', text: typeof result.text === 'string' && result.text.length > 0 ? result.text : t('failed') })
+          }
           await refreshAutoBrief()
         } catch (_error) {
-          // Quiet by design: a failed toggle does not interrupt the dialog.
+          // Quiet by design: a transport failure does not interrupt the dialog.
         } finally {
           setAutoBusy(false)
         }

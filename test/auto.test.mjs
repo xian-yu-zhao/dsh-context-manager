@@ -172,6 +172,24 @@ test('planAutoPrune: keepRecentTurns=0 clears the completed turn at the next tur
   assert.deepEqual(plan.candidates.map((item) => item.seq), [2, 4])
 })
 
+test('planAutoPrune: maxCandidates bounds one pass and leaves the rest for later requests', () => {
+  const events = []
+  for (let i = 1; i <= 6; i += 1) {
+    events.push(call(i * 2 - 1, 1, `c${i}`, 'read'))
+    events.push(result(i * 2, 1, `c${i}`, big(2000)))
+  }
+  const toolNames = collectToolNames(events)
+  const bounded = planAutoPrune(events, {
+    currentTurn: 3,
+    config: cfg({ keepRecentTurns: 0, minChars: 1000 }),
+    toolNames,
+    maxCandidates: 2,
+  })
+  assert.deepEqual(bounded.candidates.map((item) => item.seq), [2, 4], 'a pass writes at most maxCandidates placeholders')
+  const full = planAutoPrune(events, { currentTurn: 3, config: cfg({ keepRecentTurns: 0 }), toolNames })
+  assert.equal(full.candidates.length, 6, 'without the bound the same surface still yields every candidate')
+})
+
 test('planAutoPrune: string content stays a string placeholder; tool fallback works without a call name', () => {
   const events = [result(2, 1, 'c1', 'y'.repeat(1500))]
   const plan = planAutoPrune(events, { currentTurn: 3, config: cfg({ keepRecentTurns: 0, minChars: 1000 }) })
