@@ -1756,7 +1756,11 @@ export function planAutoPrune(events, options = {}) {
       ?? (typeof message.source?.toolName === 'string' && message.source.toolName.length > 0 ? message.source.toolName : undefined)
       ?? (typeof message.source?.name === 'string' && message.source.name.length > 0 ? message.source.name : undefined)
       ?? ''
-    if (tool.length > 0 && excluded.has(tool)) continue
+    // Fail closed: without a toolCallId a restore cannot be pinned, and without
+    // a resolvable tool name the exclusion list cannot be honoured — leave the
+    // result alone rather than prune something the user asked to keep.
+    if (callId.length === 0 || tool.length === 0) continue
+    if (excluded.has(tool)) continue
     const isError = Boolean(data.error) || message.isError === true
     if (config.preserveErrors !== false && isError) continue
     const info = toolResultContentInfo(message.content)

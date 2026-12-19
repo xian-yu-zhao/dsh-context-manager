@@ -190,13 +190,21 @@ test('planAutoPrune: maxCandidates bounds one pass and leaves the rest for later
   assert.equal(full.candidates.length, 6, 'without the bound the same surface still yields every candidate')
 })
 
-test('planAutoPrune: string content stays a string placeholder; tool fallback works without a call name', () => {
-  const events = [result(2, 1, 'c1', 'y'.repeat(1500))]
-  const plan = planAutoPrune(events, { currentTurn: 3, config: cfg({ keepRecentTurns: 0, minChars: 1000 }) })
+test('planAutoPrune: string content stays a string placeholder; unknown tools or callIds are skipped (fail closed)', () => {
+  const events = [call(1, 1, 'c1', 'read'), result(2, 1, 'c1', 'y'.repeat(1500))]
+  const plan = planAutoPrune(events, { currentTurn: 3, config: cfg({ keepRecentTurns: 0, minChars: 1000 }), toolNames: collectToolNames(events) })
   assert.equal(plan.candidates.length, 1)
-  assert.equal(plan.candidates[0].tool, 'tool')
+  assert.equal(plan.candidates[0].tool, 'read')
   assert.equal(typeof plan.candidates[0].placeholderContent, 'string')
   assert.ok(plan.candidates[0].placeholderContent.startsWith(AUTO_PLACEHOLDER_PREFIX))
+  const unknownTool = planAutoPrune([result(4, 1, 'c9', 'z'.repeat(1500))], {
+    currentTurn: 3, config: cfg({ keepRecentTurns: 0, minChars: 1000 }), toolNames: new Map(),
+  })
+  assert.equal(unknownTool.candidates.length, 0, 'a tool name that cannot be resolved is never pruned')
+  const namedButNoCall = planAutoPrune([result(6, 1, '', 'w'.repeat(1500), { message: { toolName: 'read' } })], {
+    currentTurn: 3, config: cfg({ keepRecentTurns: 0, minChars: 1000 }), toolNames: new Map(),
+  })
+  assert.equal(namedButNoCall.candidates.length, 0, 'without a toolCallId a restore could not be pinned, so it is kept')
 })
 
 test('planAutoPrune: thresholds — below minChars is kept, exactly minChars is a candidate', () => {
