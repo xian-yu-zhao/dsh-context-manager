@@ -31,10 +31,18 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   addTurnTokens,
+  autoPlaceholderText,
+  autoPruneConfig,
+  autoRuleSummary,
   buildRecall,
+  collectToolNames,
   deletedFromSurface,
+  formatAutoBrief,
+  formatAutoPreview,
+  formatAutoStatus,
   formatBatches,
   formatCleanPlan,
+  isAutoPlaceholder,
   matchUndoBatches,
   foldSurface,
   formatList,
@@ -42,6 +50,7 @@ import {
   hasToolChange,
   isTombstone,
   itemsFromSurface,
+  planAutoPrune,
   planClean,
   planDeletion,
   tombstoneData,
@@ -110,6 +119,81 @@ const LEGACY_ACK_TYPES = ['plugin:message-manager/ack']
 const IDEMPOTENT_MARKERS = ['已不在当前表面', '已经恢复', '已不在会话日志']
 /** Switch mirror for the client half; read latest from the session log window. */
 const SETTINGS_TYPE = 'plugin:context-manager/settings'
+/** Auto-prune bookkeeping: one record per placeholder (placeholderSeq → originalSeq). */
+const AUTO_RECORD_TYPE = 'plugin:context-manager/auto'
+/** Auto-prune pin: a restored tool result whose callId must never be auto-pruned again. */
+const AUTO_PIN_TYPE = 'plugin:context-manager/auto-pin'
+/** Per-session auto-prune override written by `/ctxmgr auto on|off`. */
+const AUTO_SETTING_TYPE = 'plugin:context-manager/auto-setting'
+/** Normalized `autoPrune` config per plugin ctx (set in apply). */
+const autoConfigs = new WeakMap()
+
+/** The normalized auto-prune config owned by one plugin ctx. */
+function autoConfigOf(ctx) {
+  return autoConfigs.get(ctx) ?? {
+    enabled: true,
+    keepRecentTurns: 1,
+    minChars: 1000,
+    preserveErrors: true,
+    preserveNonText: true,
+    excludedTools: [],
+    placeholderPreviewChars: 80,
+  }
+}
+
+/** Auto-prune metadata records in log order (one per placeholder created). */
+function autoRecordsOf(session) {
+  const records = []
+  for (const event of session.snapshotEvents()) {
+    const record = pluginRecordOf(event)
+    if (record === undefined || record.type !== AUTO_RECORD_TYPE) continue
+    const data = record.data ?? {}
+    if (!Number.isSafeInteger(data.placeholderSeq) || !Number.isSafeInteger(data.originalSeq)) continue
+    records.push({
+      recordSeq: record.seq,
+      placeholderSeq: data.placeholderSeq,
+      originalSeq: data.originalSeq,
+      callId: typeof data.callId === 'string' ? data.callId : '',
+      tool: typeof data.tool === 'string' ? data.tool : 'tool',
+      turn: Number.isSafeInteger(data.turn) ? data.turn : -1,
+      charsBefore: Number.isSafeInteger(data.charsBefore) ? data.charsBefore : 0,
+      tokensBefore: Number.isSafeInteger(data.tokensBefore) ? data.tokensBefore : 0,
+      tokensAfter: Number.isSafeInteger(data.tokensAfter) ? data.tokensAfter : 0,
+      freedTokens: Number.isSafeInteger(data.freedTokens) ? data.freedTokens : 0,
+      batchId: typeof data.batchId === 'string' ? data.batchId : undefined,
+    })
+  }
+  return records
+}
+
+/** CallIds restored by the user; auto-prune never touches them again. */
+function autoPinnedCallIds(session) {
+  const pinned = new Set()
+  for (const event of session.snapshotEvents()) {
+    const record = pluginRecordOf(event)
+    if (record === undefined || record.type !== AUTO_PIN_TYPE) continue
+    const callId = record.data?.callId
+    if (typeof callId === 'string' && callId.length > 0) pinned.add(callId)
+  }
+  return pinned
+}
+
+/** Session override written by `/ctxmgr auto on|off`, or undefined when none. */
+function autoSessionOverride(session) {
+  let override
+  for (const event of session.snapshotEvents()) {
+    const record = pluginRecordOf(event)
+    if (record === undefined || record.type !== AUTO_SETTING_TYPE) continue
+    if (typeof record.data?.enabled === 'boolean') override = record.data.enabled
+  }
+  return override
+}
+
+/** Effective enabled state: session override first, patch default otherwise. */
+function autoResolvedEnabled(session, baseConfig) {
+  const override = autoSessionOverride(session)
+  return override === undefined ? baseConfig.enabled === true : override
+}
 
 /**
  * Read the `syncTranscript` patch switch.
@@ -587,6 +671,11 @@ async function undoBatch(ctx, agent, batchId) {
       ? '找不到该批次记录（/ctxmgr batches 查看台账）。'
       : '还没有可撤销的批次记录（台账为空、这些批次都已撤销，或只有恢复类操作）。')
   }
+  return restoreBatchTarget(ctx, agent, session, target)
+}
+
+/** Restore every still-on-surface record of one ledger batch and record the undo. */
+async function restoreBatchTarget(ctx, agent, session, target) {
   const restoreSeqs = target.tombstoneSeqs.filter((seq) => session.surface.nodes.includes(seq))
   if (restoreSeqs.length === 0) throw new Error('该批次已没有仍在表面的删除记录（可能已恢复过）。')
   const undoBatchId = randomUUID()
@@ -613,6 +702,22 @@ async function undoBatch(ctx, agent, batchId) {
   }
 }
 
+/** `/ctxmgr auto undo` — restore the most recent still-live auto-prune batch. */
+async function undoAutoBatch(ctx, agent) {
+  const session = liveSession(ctx, agent)
+  const batches = batchesFromLog(ctx, session)
+  const undoneIds = new Set(batches
+    .filter((entry) => entry.op === 'undo' && typeof entry.reason === 'string')
+    .map((entry) => entry.reason))
+  const target = [...batches].reverse().find((entry) => entry.op === 'auto-prune'
+    && typeof entry.batchId === 'string'
+    && !undoneIds.has(entry.batchId)
+    && Array.isArray(entry.tombstoneSeqs)
+    && entry.tombstoneSeqs.some((seq) => session.surface.nodes.includes(seq)))
+  if (target === undefined) throw new Error('还没有可撤销的自动清理批次（或最近一批已恢复）。')
+  return restoreBatchTarget(ctx, agent, session, target)
+}
+
 /**
  * Classify one tombstone into a restore plan without mutating the Session.
  * @throws when the tombstone or its original group cannot be restored safely.
@@ -620,6 +725,16 @@ async function undoBatch(ctx, agent, batchId) {
 function planRestore(session, tombstoneSeq) {
   if (!session.surface.nodes.includes(tombstoneSeq)) throw new Error('该删除记录已不在当前表面，可能已被恢复。')
   const tombstone = session.eventAt(tombstoneSeq)
+  if (isAutoPlaceholder(tombstone)) {
+    const record = autoRecordsOf(session).find((entry) => entry.placeholderSeq === tombstoneSeq)
+    if (record === undefined) throw new Error('找不到该自动清理占位符对应的记录，无法恢复。')
+    const bySeq = new Map(session.snapshotEvents().map((event) => [event.seq, event]))
+    const original = bySeq.get(record.originalSeq)
+    if (original === undefined || original.type !== 'tool/result') {
+      throw new Error('自动清理的原始工具结果已不在会话日志中，无法恢复。')
+    }
+    return { kind: 'autoTool', placeholder: tombstone, original, record }
+  }
   if (!isTombstone(tombstone)) throw new Error('该序号不是本插件的删除记录。')
   const targets = tombstone.sourceEventSeqs
   if (!Array.isArray(targets) || targets.length === 0) throw new Error('删除记录缺少原始消息引用。')
@@ -681,6 +796,25 @@ function appendAssistantCopy(session, original, tombstoneSeq, turn, step) {
 /** Restore one tombstone inside the request's open step. */
 function restoreOne(session, tombstoneSeq, turn, step) {
   const plan = planRestore(session, tombstoneSeq)
+  if (plan.kind === 'autoTool') {
+    // A tool/result may only be surface-replaced by changing message.content:
+    // keep every other field exactly as the placeholder carried it and put the
+    // original content back. Pin the toolCallId so the next auto-prune pass
+    // does not silently clear a restore the user just asked for.
+    const placeholderData = plan.placeholder.data
+    session.append('tool/result', {
+      ...placeholderData,
+      message: { ...placeholderData.message, content: plan.original.data.message.content },
+    }, {
+      surfaceOp: { op: 'replace', startSeq: tombstoneSeq, endSeq: tombstoneSeq },
+      sourceEventSeqs: [tombstoneSeq],
+    })
+    const callId = placeholderData.message?.toolCallId
+    if (typeof callId === 'string' && callId.length > 0) {
+      appendPluginRecord(session, AUTO_PIN_TYPE, { callId })
+    }
+    return
+  }
   if (plan.kind === 'user') {
     session.append(
       'user/message',
@@ -757,6 +891,157 @@ function restoreOne(session, tombstoneSeq, turn, step) {
     return
   }
   throw new Error('不支持恢复该删除记录。')
+}
+
+/**
+ * Quiet background pass: replace older, eligible tool results with compact
+ * placeholders right before a request is derived (inside the open step).
+ * Never throws into the request path: any failure is logged and skipped.
+ */
+function autoPrunePass(ctx, agent, session, turn, step) {
+  try {
+    if (!Number.isSafeInteger(turn) || !Number.isSafeInteger(step)) return
+    const base = autoConfigOf(ctx)
+    if (!autoResolvedEnabled(session, base)) return
+    const events = surfaceEventsSync(session)
+    const bySeq = new Map(events.map((event) => [event.seq, event]))
+    const plan = planAutoPrune(events, {
+      currentTurn: turn,
+      config: { ...base, enabled: true },
+      toolNames: collectToolNames(session.snapshotEvents()),
+      pinnedCallIds: autoPinnedCallIds(session),
+    })
+    if (plan.candidates.length === 0) return
+    const batchId = randomUUID()
+    const placeholderSeqs = []
+    const originalSeqs = []
+    let freedTokens = 0
+    for (const candidate of plan.candidates) {
+      try {
+        const original = bySeq.get(candidate.seq)
+        if (original === undefined || original.type !== 'tool/result') continue
+        const data = original.data
+        // DSH validates a tool-result rewrite by allowing ONLY message.content
+        // to differ; spread the payload and swap the content, nothing else.
+        const replacement = session.append('tool/result', {
+          ...data,
+          message: { ...data.message, content: candidate.placeholderContent },
+        }, {
+          surfaceOp: { op: 'replace', startSeq: candidate.seq, endSeq: candidate.seq },
+          sourceEventSeqs: [candidate.seq],
+        })
+        const placeholderSeq = replacement?.seq
+        if (!Number.isSafeInteger(placeholderSeq)) continue
+        placeholderSeqs.push(placeholderSeq)
+        originalSeqs.push(candidate.seq)
+        freedTokens += candidate.freedTokens
+        appendPluginRecord(session, AUTO_RECORD_TYPE, {
+          placeholderSeq,
+          originalSeq: candidate.seq,
+          callId: candidate.callId,
+          tool: candidate.tool,
+          turn: candidate.turn,
+          charsBefore: candidate.charsBefore,
+          tokensBefore: candidate.tokensBefore,
+          tokensAfter: candidate.tokensAfter,
+          freedTokens: candidate.freedTokens,
+          batchId,
+        })
+      } catch (error) {
+        ctx.logger?.warn?.(`context-manager: auto-prune #${candidate.seq} 失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    if (placeholderSeqs.length === 0) return
+    appendBatchLedger(session, {
+      batchId,
+      op: 'auto-prune',
+      seqs: originalSeqs,
+      tombstoneSeqs: placeholderSeqs,
+      count: placeholderSeqs.length,
+      estimatedFreedTokens: freedTokens,
+      result: 'applied',
+    })
+    ctx.logger?.info?.(`context-manager: auto-pruned ${placeholderSeqs.length} tool result(s) from older turns, ≈${freedTokens} tok (turn ${turn})`)
+  } catch (error) {
+    ctx.logger?.warn?.(`context-manager: auto-prune 跳过：${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/** Snapshot the auto-prune state for status / brief output. */
+function autoStatusInfo(ctx, session) {
+  const base = autoConfigOf(ctx)
+  const override = autoSessionOverride(session)
+  const enabled = override === undefined ? base.enabled === true : override
+  const records = autoRecordsOf(session)
+  return {
+    enabled,
+    config: base,
+    override: override !== undefined && override !== base.enabled,
+    count: records.length,
+    freedTokens: records.reduce((sum, entry) => sum + entry.freedTokens, 0),
+    pins: autoPinnedCallIds(session).size,
+    recent: records,
+  }
+}
+
+/** `/ctxmgr auto status|brief` */
+async function autoStatusCommand(ctx, agent, brief) {
+  const session = liveSession(ctx, agent)
+  const info = autoStatusInfo(ctx, session)
+  return { text: brief === true ? formatAutoBrief(info) : formatAutoStatus(info), info }
+}
+
+/** `/ctxmgr auto preview` — run the same planner against the current surface. */
+async function autoPreviewCommand(ctx, agent) {
+  const session = liveSession(ctx, agent)
+  const base = autoConfigOf(ctx)
+  const events = await readSurfaceEvents(ctx, session)
+  const open = openStepOf(session)
+  let maxTurn = 0
+  for (const event of events) {
+    if (Number.isSafeInteger(event?.data?.turn)) maxTurn = Math.max(maxTurn, event.data.turn)
+  }
+  const currentTurn = open !== undefined ? open.turn : maxTurn + 1
+  const plan = planAutoPrune(events, {
+    currentTurn,
+    config: { ...base, enabled: true },
+    toolNames: collectToolNames(session.snapshotEvents()),
+    pinnedCallIds: autoPinnedCallIds(session),
+  })
+  return { text: formatAutoPreview(plan, base), plan }
+}
+
+/** `/ctxmgr auto on|off` — durable per-session override; no open step needed. */
+function setAutoEnabled(ctx, agent, enabled) {
+  const session = liveSession(ctx, agent)
+  appendPluginRecord(session, AUTO_SETTING_TYPE, { enabled })
+  const info = autoStatusInfo(ctx, session)
+  return {
+    text: enabled
+      ? `本会话已开启自动清理（${autoRuleSummary(autoConfigOf(ctx))}）；下一次请求开始时生效。${formatAutoBrief(info)}`
+      : `本会话已关闭自动清理；下一次请求起不再清理（已清理的占位符保持原样，可用 /ctxmgr auto undo 恢复）。${formatAutoBrief(info)}`,
+    enabled,
+  }
+}
+
+/** Shared dispatcher for `/ctxmgr auto …` and the top-level `/autoprune*` shortcuts. */
+async function runAutoSubcommand(ctx, agent, parsed) {
+  try {
+    if (parsed.op === 'auto-status') return { kind: 'success', text: (await autoStatusCommand(ctx, agent, false)).text }
+    if (parsed.op === 'auto-brief') return { kind: 'success', text: (await autoStatusCommand(ctx, agent, true)).text }
+    if (parsed.op === 'auto-preview') return { kind: 'success', text: (await autoPreviewCommand(ctx, agent)).text }
+    if (parsed.op === 'auto-on') return { kind: 'success', text: setAutoEnabled(ctx, agent, true).text }
+    if (parsed.op === 'auto-off') return { kind: 'success', text: setAutoEnabled(ctx, agent, false).text }
+    if (parsed.op === 'auto-toggle') {
+      const session = liveSession(ctx, agent)
+      const next = !autoResolvedEnabled(session, autoConfigOf(ctx))
+      return { kind: 'success', text: setAutoEnabled(ctx, agent, next).text }
+    }
+    if (parsed.op === 'auto-undo') return { kind: 'success', text: (await undoAutoBatch(ctx, agent)).text }
+    return undefined
+  } catch (error) {
+    return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 /** List current surface messages plus deleted records and durable queue. */
@@ -1289,6 +1574,10 @@ function ensureAgentListener(ctx, agent) {
   const stop = owner.on('agent/request', (payload, next) => {
     if (payload === undefined || payload.agent === undefined || payload.agent.id !== id) return next()
     applyQueuedOperations(ctx, liveAgent, payload.turn, payload.step)
+    // Runs after queued restores (so a just-restored result is pinned first)
+    // and before the request is derived, inside the open step.
+    const activeSession = ctx.sessions.get(id)
+    if (activeSession !== undefined) autoPrunePass(ctx, liveAgent, activeSession, payload.turn, payload.step)
     return next()
   })
   const disposeOwnerEffect = typeof owner.effect === 'function'
@@ -1312,6 +1601,17 @@ function parseCommand(rawInput) {
   const head = parts[0].toLowerCase()
   if (head === 'list' || head === 'ls') return { op: 'list' }
   if (head === 'turns' || head === 'list-turns' || head === 'ls-turns') return { op: 'list-turns' }
+  if (head === 'auto') {
+    const rest = text.slice(head.length).trim().toLowerCase()
+    if (rest === '' || rest === 'status') return { op: 'auto-status' }
+    if (rest === 'brief') return { op: 'auto-brief' }
+    if (rest === 'preview' || rest === 'dry-run' || rest === 'dryrun') return { op: 'auto-preview' }
+    if (rest === 'on' || rest === 'enable') return { op: 'auto-on' }
+    if (rest === 'off' || rest === 'disable') return { op: 'auto-off' }
+    if (rest === 'toggle') return { op: 'auto-toggle' }
+    if (rest === 'undo' || rest === 'restore') return { op: 'auto-undo' }
+    return { op: 'invalid', reason: `auto 不认识的子命令 “${parts[1] ?? ''}”。可用：status | preview | on | off | undo。` }
+  }
   if (head === 'clean') {
     const rest = text.slice(head.length).trim()
     if (rest.length === 0) return { op: 'invalid', reason: '缺少要释放的 token 预算。' }
@@ -1376,6 +1676,7 @@ function parseCommand(rawInput) {
 }
 
 export function apply(ctx, config) {
+  autoConfigs.set(ctx, autoPruneConfig(config, ctx.logger))
   // Read the patch switch once per activation: it only decides whether the client
   // half hides transcript rows, never how deletions, tombstones or the queue work.
   const syncTranscript = syncTranscriptEnabled(config, ctx.logger)
@@ -1407,12 +1708,15 @@ export function apply(ctx, config) {
 
   const command = ctx.commands.register({
     name: 'ctxmgr',
-    description: '列出、批量删除或恢复当前会话中的单条消息，并按轮删除整轮对话，支持按 token 预算自动清理（仅移出/恢复模型上下文，保留原始日志）。',
-    input: { hint: 'list | turns | delete <序号,...> | deleteturn <轮号,...> | clean <目标tokens> [--dry-run] [--min n] [--protect n] | compact <起序号> <止序号> | batches | undo-batch [batchId] | restore <删除记录序号,...>' },
+    description: '列出、批量删除或恢复当前会话中的单条消息，并按轮删除整轮对话，支持按 token 预算自动清理、可选的后台自动清理旧工具结果（仅移出/恢复/占位模型上下文，保留原始日志）。',
+    input: { hint: 'list | turns | delete <序号,...> | deleteturn <轮号,...> | clean <目标tokens> [--dry-run] [--min n] [--protect n] | compact <起序号> <止序号> | batches | undo-batch [batchId] | restore <删除记录序号,...> | auto [status|preview|on|off|undo]' },
     recordInput: false,
     async handler(invocation) {
       try {
         const parsed = parseCommand(invocation.rawInput)
+        if (typeof parsed.op === 'string' && parsed.op.startsWith('auto-')) {
+          return runAutoSubcommand(ctx, invocation.agent, parsed)
+        }
         if (parsed.op === 'list') {
           const result = await listMessages(ctx, invocation.agent)
           return { kind: 'success', text: result.text }
@@ -1453,12 +1757,36 @@ export function apply(ctx, config) {
           const result = await restoreMessages(ctx, invocation.agent, parsed.seqs)
           return { kind: 'success', text: result.text }
         }
-        return { kind: 'error', text: `${parsed.reason} 用法：/ctxmgr list | /ctxmgr turns | /ctxmgr delete <序号,...> | /ctxmgr deleteturn <轮号,...> | /ctxmgr clean <目标tokens> [--dry-run] [--min n] [--protect n] | /ctxmgr compact <起序号> <止序号> | /ctxmgr batches | /ctxmgr undo-batch [batchId] | /ctxmgr restore <删除记录序号,...>` }
+        return { kind: 'error', text: `${parsed.reason} 用法：/ctxmgr list | /ctxmgr turns | /ctxmgr delete <序号,...> | /ctxmgr deleteturn <轮号,...> | /ctxmgr clean <目标tokens> [--dry-run] [--min n] [--protect n] | /ctxmgr compact <起序号> <止序号> | /ctxmgr batches | /ctxmgr undo-batch [batchId] | /ctxmgr restore <删除记录序号,...> | /ctxmgr auto [status|preview|on|off|undo]` }
       } catch (error) {
         return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
       }
     },
   })
+
+  // DSH's command registry is flat (one registered name per slash entry, no
+  // subcommand autocomplete), so the auto-prune actions also get their own
+  // top-level shortcuts that show up directly in the `/` menu.
+  const autoAlias = (name, description, buildParsed) => ctx.commands.register({
+    name,
+    description,
+    recordInput: false,
+    async handler(invocation) {
+      const parsed = buildParsed(invocation.rawInput)
+      if (parsed.op === 'invalid') return { kind: 'error', text: parsed.reason }
+      return runAutoSubcommand(ctx, invocation.agent, parsed)
+    },
+  })
+  const autoCommands = [
+    autoAlias('autoprune', '自动清理旧工具结果：查看状态，或带参数 status | preview | on | off | undo（默认 status）', (raw) => {
+      const rest = typeof raw === 'string' ? raw.trim() : ''
+      return parseCommand(rest.length > 0 ? `auto ${rest}` : 'auto')
+    }),
+    autoAlias('autoprune_on', '开启本会话的自动清理：旧工具结果内容换成可恢复占位符', () => ({ op: 'auto-on' })),
+    autoAlias('autoprune_off', '关闭本会话的自动清理（已清理的占位符保持原样，可用 /autoprune_undo 恢复）', () => ({ op: 'auto-off' })),
+    autoAlias('autoprune_preview', '预览下一轮自动清理会处理哪些旧工具结果（不改动任何内容）', () => ({ op: 'auto-preview' })),
+    autoAlias('autoprune_undo', '恢复最近一批被自动清理的工具结果', () => ({ op: 'auto-undo' })),
+  ]
 
   const tool = ctx.tools.register({
     name: 'context_manager',
@@ -1588,6 +1916,7 @@ export function apply(ctx, config) {
   ctx.effect(() => () => {
     tool()
     command()
+    for (const dispose of autoCommands) dispose()
     stopCreated()
     const agentListeners = listenerRegistry(ctx)
     for (const entry of [...agentListeners.values()]) {

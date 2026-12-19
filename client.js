@@ -816,6 +816,7 @@ function pendingRecallCards(input) {
       estimated: '估算值：ASCII 按 4 字符 ≈ 1 token、中日韩与全角字符约 1 字符 1 token，密集 JSON 仍是近似值',
       totalTokens: '当前总占用 ≈{tokens} tokens（估算）',
       cleanHint: '清理仅选取大体积工具/助手消息，按估算 token 降序，用户消息与最近 3 条受保护',
+      autoToggleHint: '点击开启或关闭本会话的自动清理（旧工具结果占位，可恢复）',
       protectedUser: '用户消息受保护',
       filterLabel: '过滤',
       filterAll: '全部',
@@ -911,6 +912,7 @@ function pendingRecallCards(input) {
       estimated: 'Estimate: ASCII ≈ 4 characters per token, CJK / full-width ≈ 1 token per character; dense JSON stays approximate',
       totalTokens: 'Current usage ≈{tokens} tokens (estimated)',
       cleanHint: 'Cleaning picks only large tool/assistant messages ranked by estimated tokens; user messages and the most recent 3 messages are protected',
+      autoToggleHint: 'Click to toggle auto-prune for this session (older tool results become recoverable placeholders)',
       protectedUser: 'User messages protected',
       filterLabel: 'Filter',
       filterAll: 'All',
@@ -1019,6 +1021,9 @@ function pendingRecallCards(input) {
 .dshmm-cleanlabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);flex:auto;min-width:0}
 .dshmm-cleaninput{appearance:none;border:0.5px solid var(--dsw-alias-border-l2);border-radius:6px;padding:4px 8px;font:inherit;font-size:11px;line-height:16px;width:96px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
 .dshmm-cleaninput:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dshmm-autoline{appearance:none;border:0;background:none;padding:0;font:inherit;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);opacity:.75;cursor:pointer;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:left}
+.dshmm-autoline:hover:not(:disabled){opacity:1;text-decoration:underline}
+.dshmm-autoline:disabled{cursor:default;opacity:.45}
 .dshmm-chip{flex:none;font-size:10px;line-height:15px;padding:0 6px;margin-top:2px;border-radius:5px;white-space:nowrap}
 .dshmm-chipProtect{color:var(--dsw-alias-brand-primary);background:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent)}
 .dshmm-filterbar{display:flex;align-items:center;gap:8px;margin:8px 20px 0;flex:none;flex-wrap:wrap}
@@ -1679,6 +1684,37 @@ function pendingRecallCards(input) {
       const [currentCollapsed, setCurrentCollapsed] = useState(true)
       const [cleanBudget, setCleanBudget] = useState('20000')
       const [roleFilter, setRoleFilter] = useState('all')
+      const [autoBrief, setAutoBrief] = useState(undefined)
+      const [autoBusy, setAutoBusy] = useState(false)
+
+      const refreshAutoBrief = useCallback(async () => {
+        try {
+          const execution = await manager.executeCommand(sessionId, '/ctxmgr auto brief')
+          const result = execution?.result !== undefined ? execution.result : execution
+          if (result !== undefined && result !== null && result.kind === 'success' && typeof result.text === 'string') {
+            setAutoBrief(result.text)
+          }
+        } catch (_error) {
+          // Quiet by design: without the brief the muted line simply stays hidden.
+        }
+      }, [manager, sessionId])
+
+      useEffect(() => {
+        refreshAutoBrief()
+      }, [refreshAutoBrief])
+
+      const toggleAuto = async () => {
+        if (busy || autoBusy || autoBrief === undefined) return
+        setAutoBusy(true)
+        try {
+          await manager.executeCommand(sessionId, '/ctxmgr auto toggle')
+          await refreshAutoBrief()
+        } catch (_error) {
+          // Quiet by design: a failed toggle does not interrupt the dialog.
+        } finally {
+          setAutoBusy(false)
+        }
+      }
 
       useEffect(() => {
         const panel = panelRef.current
@@ -2389,6 +2425,20 @@ function pendingRecallCards(input) {
                 ? t('busy')
                 : `${t('count', { count: items.length })} · ${t('totalTokens', { tokens: totalTokens.toLocaleString('en-US') })}${deleted.length > 0 ? ` · ${t('deletedSection')} ${deleted.length}` : ''}`,
             ),
+            autoBrief === undefined
+              ? null
+              : h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshmm-autoline',
+                  disabled: busy || autoBusy,
+                  title: t('autoToggleHint'),
+                  'aria-label': t('autoToggleHint'),
+                  onClick: toggleAuto,
+                },
+                autoBrief,
+              ),
             deleted.length === 0
               ? null
               : h(

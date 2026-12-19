@@ -1549,7 +1549,7 @@ export function formatBatches(batches, limit = 20) {
     // Undo rows count deletion records (tombstones), not messages, and a restore
     // frees no tokens — label them so the two units are never read as one.
     const undoRow = entry.op === 'undo'
-    const unit = undoRow ? '条删除记录' : '条消息'
+    const unit = undoRow ? '条删除记录' : entry.op === 'auto-prune' ? '条工具结果' : '条消息'
     const tokenText = undoRow ? '—' : `≈${tokens.toLocaleString('en-US')} tok`
     lines.push(`#${entry.recordSeq} ${short} · ${entry.op} · ${count} ${unit} · ${tokenText} · ${result}${reason}`)
   }
@@ -1572,5 +1572,284 @@ export function formatTurns(turns, limit = 50) {
   }
   lines.push('', '删除整轮：/ctxmgr deleteturn <轮号,...>')
   lines.push('整轮删除会一并移除该轮的上下文注入；恢复仍按单条删除记录粒度进行。')
+  return lines.join('\n')
+}
+
+// ---------------------------------------------------------------- auto-prune
+//
+// Opt-in, quiet background pruning of older tool results. Only the content of
+// a `tool/result` node is swapped for a compact placeholder (DSH allows tool
+// results to be surface-replaced only by changing `message.content`), so the
+// tool-call pairing, the original append-only event and every other field stay
+// intact. Everything here is pure: the Host owns appends, plugin records and
+// the pin/setting bookkeeping.
+
+/** Marker prefix shared by every auto-pruned tool-result placeholder. */
+export const AUTO_PLACEHOLDER_PREFIX = '[ctxmgr auto-pruned'
+
+/** Defaults for the automatic tool-result pruning; on by default, opt-out per patch or per session. */
+export const AUTO_PRUNE_DEFAULTS = Object.freeze({
+  enabled: true,
+  keepRecentTurns: 1,
+  minChars: 1000,
+  preserveErrors: true,
+  preserveNonText: true,
+  excludedTools: Object.freeze(['skill', 'write', 'edit', 'task']),
+  placeholderPreviewChars: 80,
+})
+
+/**
+ * Normalize the `autoPrune` patch config into a complete, validated object.
+ * Invalid values fall back to the defaults and are reported once through the
+ * optional logger; a typo must never silently change what gets pruned.
+ */
+export function autoPruneConfig(patchConfig, logger = undefined) {
+  const raw = patchConfig !== null && typeof patchConfig === 'object'
+    && patchConfig.autoPrune !== null && typeof patchConfig.autoPrune === 'object'
+    && !Array.isArray(patchConfig.autoPrune)
+    ? patchConfig.autoPrune
+    : {}
+  const warn = (message) => logger?.warn?.(`context-manager: ${message}`)
+  const bool = (key, fallback) => {
+    const value = raw[key]
+    if (value === undefined) return fallback
+    if (typeof value === 'boolean') return value
+    warn(`配置项 autoPrune.${key} 只接受布尔值，收到 ${typeof value}；按默认值 ${fallback} 处理。`)
+    return fallback
+  }
+  const int = (key, fallback, min, max) => {
+    const value = raw[key]
+    if (value === undefined) return fallback
+    if (Number.isSafeInteger(value) && value >= min && value <= max) return value
+    warn(`配置项 autoPrune.${key} 需要 ${min}..${max} 的整数，收到 ${String(value)}；按默认值 ${fallback} 处理。`)
+    return fallback
+  }
+  let excludedTools = [...AUTO_PRUNE_DEFAULTS.excludedTools]
+  if (raw.excludedTools !== undefined) {
+    if (Array.isArray(raw.excludedTools)) {
+      excludedTools = raw.excludedTools.filter((name) => typeof name === 'string' && name.length > 0)
+    } else {
+      warn(`配置项 autoPrune.excludedTools 只接受字符串数组，收到 ${typeof raw.excludedTools}；按默认值处理。`)
+    }
+  }
+  return {
+    enabled: bool('enabled', AUTO_PRUNE_DEFAULTS.enabled),
+    keepRecentTurns: int('keepRecentTurns', AUTO_PRUNE_DEFAULTS.keepRecentTurns, 0, 50),
+    minChars: int('minChars', AUTO_PRUNE_DEFAULTS.minChars, 1, 10_000_000),
+    preserveErrors: bool('preserveErrors', AUTO_PRUNE_DEFAULTS.preserveErrors),
+    preserveNonText: bool('preserveNonText', AUTO_PRUNE_DEFAULTS.preserveNonText),
+    excludedTools,
+    placeholderPreviewChars: int('placeholderPreviewChars', AUTO_PRUNE_DEFAULTS.placeholderPreviewChars, 0, 2000),
+  }
+}
+
+/** Build a callId → tool name map from `tool/call` events (logs carry no toolName on results). */
+export function collectToolNames(events) {
+  const names = new Map()
+  if (!Array.isArray(events)) return names
+  for (const event of events) {
+    if (event === null || typeof event !== 'object' || event.type !== 'tool/call') continue
+    const callId = event.data?.callId
+    const name = event.data?.name
+    if (typeof callId === 'string' && callId.length > 0 && typeof name === 'string' && name.length > 0) {
+      names.set(callId, name)
+    }
+  }
+  return names
+}
+
+/** Whether a surface event is one of our auto-pruned tool-result placeholders. */
+export function isAutoPlaceholder(event) {
+  if (event === null || typeof event !== 'object' || event.type !== 'tool/result') return false
+  const content = event.data?.message?.content
+  if (typeof content === 'string') return content.startsWith(AUTO_PLACEHOLDER_PREFIX)
+  if (Array.isArray(content) && content.length === 1) {
+    const first = content[0]
+    return first !== null && typeof first === 'object' && typeof first.text === 'string'
+      && first.text.startsWith(AUTO_PLACEHOLDER_PREFIX)
+  }
+  return false
+}
+
+/** Text of a tool/result content payload, plus whether any block is non-text. */
+function toolResultContentInfo(content) {
+  if (typeof content === 'string') return { text: content, hasNonText: false }
+  if (!Array.isArray(content)) return { text: '', hasNonText: false }
+  let text = ''
+  let hasNonText = false
+  for (const block of content) {
+    if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
+      text = text.length === 0 ? block.text : `${text}\n${block.text}`
+    } else if (block !== null && block !== undefined) {
+      hasNonText = true
+    }
+  }
+  return { text, hasNonText }
+}
+
+/**
+ * One-line (or two, with a head preview) placeholder for an auto-pruned result.
+ * Keeps the turn, tool name, original size and the freed-token estimate so the
+ * model can judge whether re-reading is worth it.
+ */
+export function autoPlaceholderText(params = {}) {
+  const tool = typeof params.tool === 'string' && params.tool.length > 0 ? params.tool : 'tool'
+  const turnLabel = Number.isSafeInteger(params.turn) ? `turn ${params.turn}` : 'turn ?'
+  const charsBefore = Number.isSafeInteger(params.charsBefore) ? params.charsBefore : 0
+  const tokensBefore = Number.isSafeInteger(params.tokensBefore) ? params.tokensBefore : 0
+  const head = `${AUTO_PLACEHOLDER_PREFIX} · ${turnLabel} · ${tool} · ${charsBefore} chars ≈ ${tokensBefore} tok]`
+  const previewChars = Number.isSafeInteger(params.previewChars) ? params.previewChars : 0
+  const text = typeof params.text === 'string' ? params.text : ''
+  if (previewChars <= 0 || text.length === 0) return head
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (flat.length === 0) return head
+  const points = [...flat]
+  const snippet = points.slice(0, previewChars).join('')
+  return `${head}\nhead: ${snippet}${points.length > previewChars ? '…' : ''}`
+}
+
+/**
+ * Plan one auto-prune pass against the current surface.
+ *
+ * Eligible results: `tool/result` nodes from turns `<= currentTurn - 1 -
+ * keepRecentTurns`, not already placeholders, not pinned, not errors (when
+ * preserved), no non-text blocks (when preserved), not from an excluded tool,
+ * and at least `minChars` code points long. Returns candidates only; the Host
+ * appends the replacements inside the open step.
+ * @param events - current surface events, oldest first.
+ * @param options - { currentTurn, config, toolNames, pinnedCallIds }.
+ * @returns { targetMaxTurn, candidates }.
+ */
+export function planAutoPrune(events, options = {}) {
+  const config = options.config ?? AUTO_PRUNE_DEFAULTS
+  const result = { targetMaxTurn: -1, candidates: [] }
+  if (config.enabled !== true || !Number.isSafeInteger(options.currentTurn)) return result
+  const keep = Number.isSafeInteger(config.keepRecentTurns) ? config.keepRecentTurns : AUTO_PRUNE_DEFAULTS.keepRecentTurns
+  const targetMaxTurn = options.currentTurn - 1 - keep
+  result.targetMaxTurn = targetMaxTurn
+  if (targetMaxTurn < 0 || !Array.isArray(events)) return result
+  const excluded = new Set(Array.isArray(config.excludedTools) ? config.excludedTools : [])
+  const toolNames = options.toolNames instanceof Map ? options.toolNames : new Map()
+  const pinned = options.pinnedCallIds instanceof Set ? options.pinnedCallIds : new Set()
+  const minChars = Number.isSafeInteger(config.minChars) ? config.minChars : AUTO_PRUNE_DEFAULTS.minChars
+  const previewChars = Number.isSafeInteger(config.placeholderPreviewChars)
+    ? config.placeholderPreviewChars
+    : AUTO_PRUNE_DEFAULTS.placeholderPreviewChars
+  for (const event of events) {
+    if (event === null || typeof event !== 'object' || event.type !== 'tool/result') continue
+    const data = event.data
+    const message = data?.message
+    if (data === null || typeof data !== 'object' || message === null || typeof message !== 'object') continue
+    const turn = data.turn
+    if (!Number.isSafeInteger(turn) || turn > targetMaxTurn) continue
+    if (isAutoPlaceholder(event)) continue
+    const callId = typeof message.toolCallId === 'string' ? message.toolCallId : ''
+    if (callId.length > 0 && pinned.has(callId)) continue
+    const tool = toolNames.get(callId)
+      ?? (typeof message.toolName === 'string' && message.toolName.length > 0 ? message.toolName : undefined)
+      ?? (typeof message.source?.toolName === 'string' && message.source.toolName.length > 0 ? message.source.toolName : undefined)
+      ?? (typeof message.source?.name === 'string' && message.source.name.length > 0 ? message.source.name : undefined)
+      ?? ''
+    if (tool.length > 0 && excluded.has(tool)) continue
+    const isError = Boolean(data.error) || message.isError === true
+    if (config.preserveErrors !== false && isError) continue
+    const info = toolResultContentInfo(message.content)
+    if (info.hasNonText && config.preserveNonText !== false) continue
+    if (info.text.length === 0) continue
+    const charsBefore = [...info.text].length
+    if (charsBefore < minChars) continue
+    const tokensBefore = estimateTextTokens(info.text)
+    const placeholderText = autoPlaceholderText({
+      turn,
+      tool,
+      charsBefore,
+      tokensBefore,
+      text: info.text,
+      previewChars,
+    })
+    const charsAfter = [...placeholderText].length
+    if (charsAfter >= charsBefore) continue
+    const tokensAfter = estimateTextTokens(placeholderText)
+    const placeholderContent = typeof message.content === 'string'
+      ? placeholderText
+      : [{ type: 'text', text: placeholderText }]
+    result.candidates.push({
+      seq: event.seq,
+      turn,
+      tool: tool.length > 0 ? tool : 'tool',
+      callId,
+      charsBefore,
+      tokensBefore,
+      charsAfter,
+      tokensAfter,
+      freedTokens: Math.max(0, tokensBefore - tokensAfter),
+      placeholderText,
+      placeholderContent,
+    })
+  }
+  return result
+}
+
+/** Short description of the active auto-prune rules. */
+export function autoRuleSummary(config = AUTO_PRUNE_DEFAULTS) {
+  const excluded = Array.isArray(config.excludedTools) && config.excludedTools.length > 0
+    ? `豁免 ${config.excludedTools.join(', ')}`
+    : '无豁免工具'
+  return `保留最近 ${config.keepRecentTurns} 轮 · ≥${config.minChars} 字 · ${config.preserveErrors ? '错误结果保留' : '错误结果也清'} · ${excluded}`
+}
+
+/** One quiet line for the dialog / status check. */
+export function formatAutoBrief(info = {}) {
+  if (info.enabled !== true) return '自动清理：关'
+  const config = info.config ?? AUTO_PRUNE_DEFAULTS
+  const count = Number.isSafeInteger(info.count) ? info.count : 0
+  const freed = Number.isSafeInteger(info.freedTokens) ? info.freedTokens : 0
+  const cleaned = count > 0 ? ` · 已清 ${count} 条 ≈${freed.toLocaleString('en-US')} tok` : ''
+  return `自动清理：开 · 留 ${config.keepRecentTurns} 轮 · ≥${config.minChars} 字${cleaned}`
+}
+
+/** Detailed on-demand status (command output; never shown automatically). */
+export function formatAutoStatus(info = {}) {
+  const config = info.config ?? AUTO_PRUNE_DEFAULTS
+  const lines = []
+  const overrideNote = info.override === true ? ' · 本会话覆盖了补丁默认值' : ''
+  if (info.enabled !== true) {
+    lines.push(`自动清理：关（规则：${autoRuleSummary(config)}）${overrideNote}`)
+    lines.push('开启：/ctxmgr auto on（只影响本会话，状态写入会话日志）')
+    return lines.join('\n')
+  }
+  lines.push(`自动清理：开（${autoRuleSummary(config)}）${overrideNote}`)
+  const count = Number.isSafeInteger(info.count) ? info.count : 0
+  const freed = Number.isSafeInteger(info.freedTokens) ? info.freedTokens : 0
+  const pins = Number.isSafeInteger(info.pins) ? info.pins : 0
+  if (count === 0) {
+    lines.push('本会话尚未自动清理任何工具结果；下一次请求开始时会按上面的规则检查旧轮次。')
+  } else {
+    lines.push(`本会话已自动清理 ${count} 条工具结果，估算节省 ≈${freed.toLocaleString('en-US')} tok（启发式估算）${pins > 0 ? `；已固定跳过 ${pins} 条` : ''}。`)
+    const recent = Array.isArray(info.recent) ? info.recent.slice(-5) : []
+    if (recent.length > 0) {
+      lines.push('最近清理（/ctxmgr restore <序号> 可恢复单条，恢复后会固定不再被自动清理）：')
+      for (const entry of recent) {
+        lines.push(`  #${entry.placeholderSeq} · turn ${entry.turn} · ${entry.tool} · ${entry.charsBefore} chars ≈${entry.freedTokens} tok`)
+      }
+    }
+  }
+  lines.push('预览：/ctxmgr auto preview · 恢复最近一批：/ctxmgr auto undo · 关闭：/ctxmgr auto off')
+  return lines.join('\n')
+}
+
+/** Preview of what the next auto-prune pass would do (no mutation). */
+export function formatAutoPreview(plan, config = AUTO_PRUNE_DEFAULTS) {
+  const candidates = Array.isArray(plan?.candidates) ? plan.candidates : []
+  if (candidates.length === 0) {
+    return `自动清理预览：下一轮没有符合条件的工具结果（${autoRuleSummary(config)}）。`
+  }
+  const freed = candidates.reduce((sum, item) => sum + (item.freedTokens ?? 0), 0)
+  const lines = [`自动清理预览：下一轮将清理 ${candidates.length} 条工具结果，估算释放 ≈${freed.toLocaleString('en-US')} tok（${autoRuleSummary(config)}）：`]
+  for (const item of candidates.slice(0, 15)) {
+    lines.push(`  #${item.seq} turn ${item.turn} · ${item.tool} · ${item.charsBefore} chars → 占位符 ≈${item.freedTokens} tok`)
+  }
+  if (candidates.length > 15) lines.push(`  …另 ${candidates.length - 15} 条未展开`)
+  lines.push('预览不改动任何内容，只列当前表面上的候选。')
   return lines.join('\n')
 }

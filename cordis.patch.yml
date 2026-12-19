@@ -1,3 +1,16 @@
 - insert:
     - id: context-manager
       name: '@xian-yu-zhao/dsh-context-manager'
+      # autoPrune is ON by default (keepRecentTurns 1, minChars 1000, errors
+      # preserved, non-text skipped, excludedTools [skill, write, edit, task]).
+      # Set enabled: false to turn it off globally, or use /autoprune_off for
+      # one session. Uncomment and adjust only if you want different defaults.
+      # config:
+      #   autoPrune:
+      #     enabled: true
+      #     keepRecentTurns: 1
+      #     minChars: 1000
+      #     preserveErrors: true
+      #     preserveNonText: true
+      #     excludedTools: [skill, write, edit, task]
+      #     placeholderPreviewChars: 80
