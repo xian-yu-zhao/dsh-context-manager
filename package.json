@@ -1,8 +1,8 @@
 {
   "name": "@xian-yu-zhao/dsh-context-manager",
-  "version": "1.12.0",
+  "version": "2.0.0",
   "type": "module",
-  "description": "把某一条消息或整整一轮对话从 DSH 会话的模型上下文里摘掉，原始日志不改，摘掉的还能放回去。Manage a DSH session's model context: delete single messages or whole turns, then restore them.",
+  "description": "DSH 长会话上下文管理：预览清理范围，锁定重要消息，轻量化旧工具结果，保留原始日志与恢复能力。",
   "license": "MIT",
   "author": "xian-yu-zhao",
   "keywords": [
@@ -42,6 +42,7 @@
   "files": [
     "index.js",
     "client.js",
+    "config.js",
     "core.js",
     "cordis.patch.yml",
     "locale/*.json",

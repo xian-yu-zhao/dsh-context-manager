@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0
+
+- 新增插件配置表单（宿主支持原生配置时）：可调整自动清理规则和转录同步，不需要重启插件。旧宿主保留补丁路径。请求侧增量维护工具名及锁定索引，清理预览复用配对索引。
+
+- 新增（按策略的分组预算清理）：`/ctxmgr clean <目标token> --strategy space|balanced|cache [--dry-run]`，默认 `space`（保持旧偏好，非法值也回落 `space`）。`space`（空间优先）按组唯一估算 tokens 降序（同分 seq 升序）；`balanced`（均衡）把「组 `tokens / count`（每条受影响消息平均释放 token）」的名次与「组最早 surface 位置靠后」的名次相加（两项同权），从和最小的组开始选，同分比密度、tokens、seq；`cache`（缓存优先）按组在当前 surface 上的最早位置索引 `firstIndex` 降序，让未变化的前缀尽量长——按 surface 位置而不是 seq 数值（恢复出的消息可能是更大的新 seq 却位于早期）。三种都是纯估算读法：预算与节省均为启发式估算，不是实际账单，`cache` 也不估算真实缓存命中率。`--dry-run` 预览返回 `plan:<计划编号>`；执行时可用 `--expect <计划编号>`（工具 `clean` 的 `expect`）把执行固定到那次预览，预算、策略或上下文变化后拒绝并要求重新预览。旧 `--min` / `--protect`、`--dry-run` 别名与工具参数全部保留，`compact` 不变。
+- 变更（clean 成组与整组保护）：`planGroupedClean` 以 `planDeletion` 的工具调用闭包为最小单位，再做超图连通分量合并——一次并行工具调用及其结果、同一 assistant 的工具调用与结果、经共享 `callId` / 结果连通的节点同组；组内任一成员命中用户 / 上下文 / 系统 / 最近 `protectRecent` 条（按当前可见消息列表尾部计数，默认 3）/ 已 pin，整组不入选；整组唯一 token 低于 `minCandidateTokens`（默认 100）也不入选。用户消息与上下文消息永不入选。旧 `planClean` / `formatCleanPlan` / `planDeletion` 保留供旧路径兼容。
+- 新增（只读清理建议）：`/ctxmgr recommend` 只读，不删除、不写日志 / 台账 / plugin 记录；三条规则 `duplicate-tool-call`（工具名 + `arguments` 文本 + 该次调用的 `tool/result` 输出三者完全相同，保留较新；缺可见输出的调用不参与）、`duplicate-text`（assistant 文本完全相同，保留较新）、`same-file-coverage`（同一文件路径下较新读取区间覆盖较早读取区间，仅读工具；同参不同输出的 `read` 仍可单独命中，不与 exact 规则合并）只提示，`autoDelete:false`；受保护组（用户 / 上下文 / 最近 / pin）不出现在建议里。输出写明「仅提示，不会自动删除 / 不会写入记录」。工具 `context_manager` 新增同名 action `recommend`。
+- 新增（当前会话锁定）：`/ctxmgr pin <seq,...>` / `unpin <seq,...>` / `pins`（工具同名 action）。只能锁定当前有效上下文消息（非墓碑、非自动占位符，限 user / assistant / developer 消息与 tool/result），状态存只追加的 `plugin:context-manager/pin` 记录（`{ seqs, pinned }`），作用域为当前会话；`pins` 只列当前表面上仍有效的锁定消息。被 pin 的消息同时保护 `clean`（整组）、自动清理（auto-prune）、显式删除 / 整轮删除与手动 `lighten`，需先 `unpin` 才能操作。
+- 新增（单条轻量化）：`/ctxmgr lighten <seq> [metadata|head|edges]`（默认 `metadata`；工具同名 action `lighten`，参数 `seqs` / `mode`）。只支持尚未轻量化、非错误、纯文本的当前 `tool/result`：`metadata` 只保留占位头（工具 / 轮次 / 原始大小等元数据）；`head` 追加开头最多 320 字符；`edges` 追加开头与末尾各最多 160 字符；摘要不比原文短时拒绝。只改 `message.content`、原位追加 `tool/result` 表面替换，原始日志保留；有开放步骤且目标在更早步骤时立即生效，否则写 `plugin:context-manager/pending`（`op: 'lighten'`，带 `mode`）由下一请求重放。台账记 `op: 'lighten'`；`restore <占位消息 seq>` 或 `undo-batch` 原位恢复。轻量化复用 `plugin:context-manager/auto` 记录保存对应关系与 `mode`，不新增记录类型。
+- 修复（面板全选）：全选只作用于当前角色 / 搜索视图里可见的当前消息行；先前已选、被过滤隐藏的行不受全选 / 清空影响，并提示「另有 N 条已选不在当前视图」，可一键「清除隐藏选择」；用户消息与不可恢复的已删行维持原有的不可选 / 受保护逻辑，删除确认不削弱。
+- 文档：面向中文社区维护中文文档——`README.md` 精简到 140 行，把默认值、配置示例、统计依据、记录字段与已知瑕疵分流到 `docs/DETAIL.zh.md`，维护说明集中到中文 `CONTRIBUTING.md`；`README.en.md` 与 `docs/DETAIL.md` 保留为 1.12.0 历史英文档，不再逐版同步，中文首页与中文详情不再主推英文版（打包与 locale 保持兼容）。README 元信息补上 `Version:` 字样，修复版本一致性守卫。
+- 兼容：不新增运行时依赖；版本升至 `2.0.0`；bundle id、客户端 loader id、会话日志格式、旧墓碑 / 队列 / ack / compact / 转录同步语义不变；旧 clean 参数与旧规划函数保留；新增 `plugin:context-manager/pin` 记录与 `clean` 的 `strategy` / `lighten` 的 `mode` 参数。
+- 验证：2.0.0 的自动化测试使用 DSH `0.3.0-rc.5` 自带的 Electron 和原生配置模块运行；1.12.0 曾在 DSH `0.2.2-rc.5` 验证。
+
 ## 1.12.0
 
 - 新增（auto-prune / 静默自动清理旧工具结果，**默认开启**、可按补丁或会话关闭）：每次请求派生之前（`agent/request`，排在排队操作重放之后、仍在开放 step 内）把保留窗口之外（`turn <= 当前轮 - 1 - keepRecentTurns`）的 `tool/result` 内容替换为可恢复占位符 `[ctxmgr auto-pruned · turn N · tool · X chars ≈ Y tok]`（可选带 `head:` 首 80 字预览）。只改 `message.content`，其余 payload 字段（`toolCallId`、`turn/step`、`meta`、`error`）原样保留，满足 DSH 对 tool-result 重写的约束；原事件、墓碑、队列、compact 与转录同步一行未改。单次 pass 最多写 40 条占位符（`AUTO_MAX_PER_PASS`），余下候选留给后续请求，避免首次在老会话上一次性写数百条；台账把一次 pass 记成一个批次，`count` 与可撤销的 `tombstoneSeqs` 因此一致。

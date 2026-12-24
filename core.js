@@ -443,7 +443,7 @@ const RECALL_ACK_TYPES = Object.freeze([
   'plugin:message-manager/ack',
 ])
 /** Queue operations a transcript card knows how to describe. */
-const RECALL_PENDING_OPS = Object.freeze(['delete', 'clean', 'restore', 'delete-turn'])
+const RECALL_PENDING_OPS = Object.freeze(['delete', 'clean', 'restore', 'delete-turn', 'lighten'])
 
 /**
  * Normalize one session window exactly like {@link hiddenTranscriptEntries}:
@@ -1117,8 +1117,26 @@ export function boundaryFor(events, indices) {
  * (or the reverse). The returned runs are contiguous surface ranges, in surface
  * order, each replaceable by a single tombstone event.
  */
-export function planDeletion(events, targetSeq) {
-  const targetIndex = events.findIndex((event) => event.seq === targetSeq)
+function deletionIndex(events) {
+  const bySeq = new Map()
+  const assistants = new Map()
+  const results = new Map()
+  const add = (map, key, index) => {
+    if (!map.has(key)) map.set(key, [])
+    map.get(key).push(index)
+  }
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]
+    if (!event) continue
+    if (!bySeq.has(event.seq)) bySeq.set(event.seq, index)
+    for (const id of toolCallIdsOf(event)) add(assistants, id, index)
+    if (event.type === 'tool/result') add(results, event.data?.message?.toolCallId, index)
+  }
+  return { bySeq, assistants, results }
+}
+
+export function planDeletion(events, targetSeq, indexed = undefined) {
+  const targetIndex = indexed ? indexed.bySeq.get(targetSeq) ?? -1 : events.findIndex((event) => event.seq === targetSeq)
   if (targetIndex < 0) return { ok: false, reason: 'not-found' }
   const target = events[targetIndex]
   if (target.type === 'system/message') return { ok: false, reason: 'system' }
@@ -1134,6 +1152,10 @@ export function planDeletion(events, targetSeq) {
     chosen.add(index)
     const callIds = new Set(toolCallIdsOf(events[index]))
     if (callIds.size === 0) return
+    if (indexed) {
+      for (const id of callIds) for (const i of indexed.results.get(id) ?? []) chosen.add(i)
+      return
+    }
     for (let i = 0; i < events.length; i += 1) {
       const event = events[i]
       if (event.type !== 'tool/result') continue
@@ -1146,12 +1168,19 @@ export function planDeletion(events, targetSeq) {
   } else if (target.type === 'tool/result') {
     const callId = target.data.message.toolCallId
     let ownerFound = false
-    for (let i = 0; i < events.length; i += 1) {
-      const event = events[i]
-      if (event.type !== 'assistant/message') continue
-      if (!toolCallIdsOf(event).includes(callId)) continue
-      ownerFound = true
-      addAssistantGroup(i)
+    if (indexed) {
+      for (const i of indexed.assistants.get(callId) ?? []) {
+        ownerFound = true
+        addAssistantGroup(i)
+      }
+    } else {
+      for (let i = 0; i < events.length; i += 1) {
+        const event = events[i]
+        if (event.type !== 'assistant/message') continue
+        if (!toolCallIdsOf(event).includes(callId)) continue
+        ownerFound = true
+        addAssistantGroup(i)
+      }
     }
     if (!ownerFound) chosen.add(targetIndex)
   }
@@ -1703,9 +1732,20 @@ export function autoPlaceholderText(params = {}) {
   if (previewChars <= 0 || text.length === 0) return head
   const flat = text.replace(/\s+/g, ' ').trim()
   if (flat.length === 0) return head
-  const points = [...flat]
-  const snippet = points.slice(0, previewChars).join('')
-  return `${head}\nhead: ${snippet}${points.length > previewChars ? '…' : ''}`
+  let width = 0
+  let points = 0
+  for (const codePoint of flat) {
+    if (points >= previewChars) break
+    width += codePoint.length
+    points += 1
+  }
+  return `${head}\nhead: ${flat.slice(0, width)}${width < flat.length ? '…' : ''}`
+}
+
+function codePointLength(text) {
+  let count = 0
+  for (const _ of text) count += 1
+  return count
 }
 
 /**
@@ -1766,7 +1806,7 @@ export function planAutoPrune(events, options = {}) {
     const info = toolResultContentInfo(message.content)
     if (info.hasNonText && config.preserveNonText !== false) continue
     if (info.text.length === 0) continue
-    const charsBefore = [...info.text].length
+    const charsBefore = codePointLength(info.text)
     if (charsBefore < minChars) continue
     const tokensBefore = estimateTextTokens(info.text)
     const placeholderText = autoPlaceholderText({
@@ -1777,7 +1817,7 @@ export function planAutoPrune(events, options = {}) {
       text: info.text,
       previewChars,
     })
-    const charsAfter = [...placeholderText].length
+    const charsAfter = codePointLength(placeholderText)
     if (charsAfter >= charsBefore) continue
     const tokensAfter = estimateTextTokens(placeholderText)
     const placeholderContent = typeof message.content === 'string'
@@ -1863,3 +1903,1004 @@ export function formatAutoPreview(plan, config = AUTO_PRUNE_DEFAULTS) {
   lines.push('预览不改动任何内容，只列当前表面上的候选。')
   return lines.join('\n')
 }
+
+// #region planner-v2
+// Group-aware cleanup planning (2.0). Everything below is pure: it reads the
+// current surface and priced items, never mutates either, and never writes a
+// session record. The legacy `planClean` / `formatCleanPlan` / `planDeletion`
+// helpers above stay untouched so existing callers keep their contract.
+
+/** Cleanup ordering strategies accepted by `planGroupedClean`. */
+export const CLEANUP_STRATEGIES = Object.freeze(['space', 'balanced', 'cache'])
+
+/** Short Chinese labels for the strategies (UI / previews). */
+export const CLEANUP_STRATEGY_LABELS = Object.freeze({
+  space: '空间优先',
+  balanced: '均衡',
+  cache: '缓存优先',
+})
+
+const CLEANUP_STRATEGY_NOTES = Object.freeze({
+  space: '空间优先：按整组可释放的估算 token 从大到小选，优先用更少的组释放更多空间。',
+  balanced: '均衡：把“每条受影响消息释放的 token”排名与“组在表面上的位置靠后”排名相加（两项同等权重），从和最小的组开始选；兼顾释放效率与保留靠前内容。',
+  cache: '缓存优先：按组在当前表面上的最早位置从后往前选（表面索引越大越先），让未变化的前缀尽量长；只是基于删除位置的启发式，不估算真实缓存命中或账单。',
+})
+
+const CLEANUP_REC_READ_TOOL = /(read|view|cat|open)/i
+const CLEANUP_REC_WRITE_TOOL = /(write|edit|patch|delete|remove|create)/i
+const CLEANUP_REC_PATH_KEYS = Object.freeze([
+  'file_path', 'filePath', 'path', 'file', 'filename', 'fileName',
+  'target_file', 'targetFile', 'absolute_path', 'absolutePath',
+])
+const CLEANUP_REC_START_KEYS = Object.freeze([
+  'start_line', 'startLine', 'line_start', 'lineStart', 'offset', 'from', 'start',
+])
+const CLEANUP_REC_END_KEYS = Object.freeze([
+  'end_line', 'endLine', 'line_end', 'lineEnd', 'to', 'end',
+])
+const CLEANUP_REC_LIMIT_KEYS = Object.freeze([
+  'limit', 'lines', 'line_count', 'lineCount', 'count',
+])
+const CLEANUP_REC_PRIORITY = Object.freeze({
+  'duplicate-tool-call': 1,
+  'duplicate-text': 2,
+  'same-file-coverage': 3,
+})
+
+/** Normalize any iterable/array of candidate seqs into a Set of safe integers. */
+function cleanupSeqSet(value) {
+  const seqs = new Set()
+  if (value === undefined || value === null) return seqs
+  const source = value instanceof Set || Array.isArray(value) ? value : [value]
+  for (const seq of source) {
+    if (Number.isSafeInteger(seq)) seqs.add(seq)
+  }
+  return seqs
+}
+
+/** Normalize the shared protection thresholds of the grouped planner. */
+function cleanupOptions(options = {}) {
+  const source = options !== null && typeof options === 'object' ? options : {}
+  const recentRaw = Number(source.protectRecent)
+  const protectRecent = source.protectRecent === undefined || source.protectRecent === null || !Number.isFinite(recentRaw)
+    ? 3
+    : Math.max(0, Math.floor(recentRaw))
+  const minRaw = Number(source.minCandidateTokens)
+  const minCandidateTokens = source.minCandidateTokens === undefined || source.minCandidateTokens === null || !Number.isFinite(minRaw)
+    ? 100
+    : Math.max(0, Math.floor(minRaw))
+  return { protectRecent, pinnedSeqs: cleanupSeqSet(source.pinnedSeqs), minCandidateTokens }
+}
+
+/** Normalize a strategy name; unknown/absent values fall back to `space`. */
+function cleanupStrategy(value) {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (CLEANUP_STRATEGIES.includes(normalized)) return normalized
+  }
+  return 'space'
+}
+
+/** One contiguous surface range as { startSeq, endSeq, seqs }. */
+function cleanupRun(events, startIndex, endIndex) {
+  const seqs = []
+  for (let index = startIndex; index <= endIndex; index += 1) seqs.push(events[index].seq)
+  return { startSeq: seqs[0], endSeq: seqs[seqs.length - 1], seqs }
+}
+
+/** Merge surface indices into contiguous runs (adjacency is by surface index). */
+function cleanupRunsFromIndices(events, indices) {
+  const runs = []
+  let start = null
+  let previous = null
+  for (const index of indices) {
+    if (start === null) {
+      start = index
+      previous = index
+      continue
+    }
+    if (index === previous + 1) {
+      previous = index
+      continue
+    }
+    runs.push(cleanupRun(events, start, previous))
+    start = index
+    previous = index
+  }
+  if (start !== null) runs.push(cleanupRun(events, start, previous))
+  return runs
+}
+
+/**
+ * Minimal ordered list of representative targets whose sequential deletion
+ * (re-planned against the live surface) removes every index of one component.
+ * Picks the target covering the most still-alive nodes each round; ties prefer
+ * more released tokens, then the earlier target seq — fully deterministic.
+ */
+function cleanupTargetsForComponent(events, indices, priceOfSeq) {
+  const remaining = new Set(indices)
+  const targets = []
+  while (remaining.size > 0) {
+    const alive = [...remaining].sort((a, b) => a - b)
+    const subEvents = alive.map((index) => events[index])
+    const indexed = deletionIndex(subEvents)
+    let best = null
+    for (let subIndex = 0; subIndex < subEvents.length; subIndex += 1) {
+      const event = subEvents[subIndex]
+      if (event?.type !== 'assistant/message' && event?.type !== 'tool/result') continue
+      const plan = planDeletion(subEvents, event.seq, indexed)
+      if (!plan.ok) continue
+      const covered = plan.indices.map((subPosition) => alive[subPosition])
+      let tokens = 0
+      for (const originalIndex of covered) tokens += priceOfSeq(events[originalIndex].seq)
+      const candidate = { seq: event.seq, covered, count: covered.length, tokens }
+      if (best === null
+        || candidate.count > best.count
+        || (candidate.count === best.count && candidate.tokens > best.tokens)
+        || (candidate.count === best.count && candidate.tokens === best.tokens && candidate.seq < best.seq)) {
+        best = candidate
+      }
+    }
+    if (best === null) return null
+    targets.push(best.seq)
+    for (const originalIndex of best.covered) remaining.delete(originalIndex)
+  }
+  return targets
+}
+
+/**
+ * Build the indivisible cleanup groups of the current surface.
+ *
+ * A group is a connected component of the deletion closure: deleting any one
+ * of its members through {@link planDeletion} drags in all its tool results
+ * and owning assistant messages, and transitive links (parallel calls, shared
+ * call ids) merge into the same component. User / context / system messages
+ * are never candidates. The newest `protectRecent` visible items and every
+ * `pinnedSeqs` seq are protected: if any member of a group is protected the
+ * whole group is blocked, so a later `planDeletion` expansion can never reach
+ * a protected message that the planner did not price.
+ *
+ * @param events - current surface events, in surface order.
+ * @param items - priced items from {@link itemsFromSurface}.
+ * @param options - { protectRecent = 3, pinnedSeqs = [], minCandidateTokens = 100 }.
+ * @returns { groups, eligible, blocked, protectedSeqs, protection, strategyNote }.
+ *   Each group carries `seq` (representative target), `targetSeqs` (ordered
+ *   targets), `seqs` (complete unique affected seqs, surface order), `runs`,
+ *   `members`, `count`, `tokens`/`freedTokens` (unique metering), `runs`,
+ *   `turns`, `span`, `firstIndex`/`lastIndex` (surface positions), `tombstones`,
+ *   `preview`, `eligible` and `blocks` (machine code + human message).
+ */
+export function buildCleanupGroups(events, items, options = {}) {
+  const evs = Array.isArray(events) ? events : []
+  const its = Array.isArray(items) ? items : []
+  const { protectRecent, pinnedSeqs, minCandidateTokens } = cleanupOptions(options)
+  const itemBySeq = new Map()
+  for (const item of its) {
+    if (item !== null && typeof item === 'object' && Number.isSafeInteger(item.seq)) itemBySeq.set(item.seq, item)
+  }
+  const indexBySeq = new Map()
+  for (let index = 0; index < evs.length; index += 1) {
+    const event = evs[index]
+    if (event !== null && typeof event === 'object' && Number.isSafeInteger(event.seq)) indexBySeq.set(event.seq, index)
+  }
+  const protectedSeqs = {
+    recent: its.slice(Math.max(0, its.length - protectRecent)).map((item) => item?.seq).filter(Number.isSafeInteger),
+    pinned: [...pinnedSeqs].sort((a, b) => a - b),
+    user: its.filter((item) => item?.role === 'user').map((item) => item.seq).filter(Number.isSafeInteger),
+    context: its.filter((item) => item?.role === 'context').map((item) => item.seq).filter(Number.isSafeInteger),
+  }
+  const recentSeqs = new Set(protectedSeqs.recent)
+  const priceOfSeq = (seq) => {
+    const item = itemBySeq.get(seq)
+    if (item !== undefined && typeof item.tokens === 'number' && Number.isFinite(item.tokens)) return item.tokens
+    const event = evs[indexBySeq.get(seq)]
+    return estimateMessageTokens(messageOf(event), event?.type === 'system/message')
+  }
+
+  // Union-find over current surface indices, linking every node of every
+  // candidate's planDeletion closure.
+  const parent = new Map()
+  const find = (index) => {
+    let root = index
+    while (parent.get(root) !== root) root = parent.get(root)
+    let cursor = index
+    while (parent.get(cursor) !== root) {
+      const next = parent.get(cursor)
+      parent.set(cursor, root)
+      cursor = next
+    }
+    return root
+  }
+  const ensure = (index) => {
+    if (!parent.has(index)) parent.set(index, index)
+  }
+  const union = (a, b) => {
+    const rootA = find(a)
+    const rootB = find(b)
+    if (rootA !== rootB) parent.set(rootB, rootA)
+  }
+  const indexed = deletionIndex(evs)
+  for (let index = 0; index < evs.length; index += 1) {
+    const event = evs[index]
+    if (event === null || typeof event !== 'object') continue
+    const role = roleOf(event)
+    if (role !== 'assistant' && role !== 'tool') continue
+    const plan = planDeletion(evs, event.seq, indexed)
+    if (!plan.ok) continue
+    ensure(index)
+    for (const member of plan.indices) {
+      ensure(member)
+      union(index, member)
+    }
+  }
+  const components = new Map()
+  for (const index of [...parent.keys()].sort((a, b) => a - b)) {
+    const root = find(index)
+    if (!components.has(root)) components.set(root, [])
+    components.get(root).push(index)
+  }
+  const groups = []
+  for (const component of components.values()) {
+    const indices = component.slice().sort((a, b) => a - b)
+    const seqs = indices.map((index) => evs[index].seq)
+    const members = indices.map((index) => {
+      const event = evs[index]
+      const item = itemBySeq.get(event.seq)
+      const turn = Number.isSafeInteger(item?.turn)
+        ? item.turn
+        : Number.isSafeInteger(event.data?.turn) ? event.data.turn : undefined
+      return {
+        seq: event.seq,
+        role: item?.role ?? roleOf(event),
+        tokens: priceOfSeq(event.seq),
+        turn,
+      }
+    })
+    const tokens = members.reduce((sum, member) => sum + member.tokens, 0)
+    const roles = { assistant: 0, tool: 0 }
+    for (const member of members) {
+      if (member.role === 'assistant' || member.role === 'tool') roles[member.role] += 1
+    }
+    const turns = [...new Set(members.map((member) => member.turn).filter(Number.isSafeInteger))]
+      .sort((a, b) => a - b)
+    const runs = cleanupRunsFromIndices(evs, indices)
+    const targets = cleanupTargetsForComponent(evs, indices, priceOfSeq)
+    const blocks = []
+    const userSeqs = members.filter((member) => member.role === 'user').map((member) => member.seq)
+    if (userSeqs.length > 0) {
+      blocks.push({ code: 'user', seqs: userSeqs, message: `包含用户消息 ${userSeqs.map((seq) => `#${seq}`).join('、')}，整组保留` })
+    }
+    const contextSeqs = members.filter((member) => member.role === 'context').map((member) => member.seq)
+    if (contextSeqs.length > 0) {
+      blocks.push({ code: 'context', seqs: contextSeqs, message: `包含上下文消息 ${contextSeqs.map((seq) => `#${seq}`).join('、')}，整组保留` })
+    }
+    const systemSeqs = members.filter((member) => member.role === 'system').map((member) => member.seq)
+    if (systemSeqs.length > 0) {
+      blocks.push({ code: 'system', seqs: systemSeqs, message: `包含系统消息 ${systemSeqs.map((seq) => `#${seq}`).join('、')}，整组保留` })
+    }
+    const pinnedMembers = members.filter((member) => pinnedSeqs.has(member.seq)).map((member) => member.seq)
+    if (pinnedMembers.length > 0) {
+      blocks.push({ code: 'pinned', seqs: pinnedMembers, message: `包含已固定（pin）的消息 ${pinnedMembers.map((seq) => `#${seq}`).join('、')}，整组保留` })
+    }
+    const recentMembers = members.filter((member) => recentSeqs.has(member.seq)).map((member) => member.seq)
+    if (recentMembers.length > 0) {
+      blocks.push({ code: 'recent', seqs: recentMembers, message: `包含最近 ${protectRecent} 条受保护消息中的 ${recentMembers.map((seq) => `#${seq}`).join('、')}，整组保留` })
+    }
+    if (targets === null) {
+      blocks.push({ code: 'unsupported', seqs: seqs.slice(), message: '这组消息无法由 planDeletion 安全成组删除' })
+    }
+    if (tokens < minCandidateTokens) {
+      blocks.push({ code: 'below-min-tokens', seqs: seqs.slice(), message: `整组估算约 ${tokens} tokens，低于候选阈值 ${minCandidateTokens}` })
+    }
+    const targetSeqs = targets ?? []
+    const representativeSeq = targetSeqs[0] ?? seqs[0]
+    const previewItem = itemBySeq.get(representativeSeq) ?? itemBySeq.get(seqs[0])
+    const representativeEvent = evs[indexBySeq.get(representativeSeq)]
+    const preview = typeof previewItem?.preview === 'string'
+      ? previewItem.preview
+      : previewOf(messageOf(representativeEvent), 160)
+    groups.push({
+      id: `group-${representativeSeq}`,
+      seq: representativeSeq,
+      targetSeqs,
+      seqs,
+      runs,
+      members,
+      count: seqs.length,
+      tokens,
+      freedTokens: tokens,
+      roles,
+      turns,
+      span: { startSeq: seqs[0], endSeq: seqs[seqs.length - 1] },
+      firstIndex: indices[0],
+      lastIndex: indices[indices.length - 1],
+      tombstones: runs.length,
+      preview,
+      eligible: blocks.length === 0,
+      blocks,
+    })
+  }
+  return {
+    groups,
+    eligible: groups.filter((group) => group.eligible),
+    blocked: groups.filter((group) => !group.eligible),
+    protectedSeqs,
+    protection: { protectRecent, pinnedSeqs: [...pinnedSeqs], minCandidateTokens },
+    strategyNote: '分组规则：同一次工具调用闭包及其连通节点为一组；组内任一消息受保护或低于阈值时整组跳过。',
+  }
+}
+
+/** Rank eligible groups by strategy; all comparisons are deterministic. */
+function rankCleanupGroups(groups, strategy) {
+  const list = groups.slice()
+  if (strategy === 'space') {
+    return list.sort((a, b) => b.tokens - a.tokens || a.seq - b.seq)
+  }
+  if (strategy === 'cache') {
+    // Surface index, not seq value: a restored message may carry a new, larger
+    // seq while sitting early on the surface.
+    return list.sort((a, b) => b.firstIndex - a.firstIndex || b.tokens - a.tokens || a.seq - b.seq)
+  }
+  const density = (group) => (group.count > 0 ? group.tokens / group.count : 0)
+  const byDensity = list.slice().sort((a, b) => density(b) - density(a) || b.tokens - a.tokens || a.seq - b.seq)
+  const densityRank = new Map(byDensity.map((group, index) => [group, index + 1]))
+  const byPosition = list.slice().sort((a, b) => b.firstIndex - a.firstIndex || b.tokens - a.tokens || a.seq - b.seq)
+  const positionRank = new Map(byPosition.map((group, index) => [group, index + 1]))
+  return list.sort((a, b) => {
+    const scoreA = densityRank.get(a) + positionRank.get(a)
+    const scoreB = densityRank.get(b) + positionRank.get(b)
+    return scoreA - scoreB || density(b) - density(a) || b.tokens - a.tokens || a.seq - b.seq
+  })
+}
+
+/**
+ * Plan a group-aware cleanup that fits a token budget.
+ *
+ * Unlike `planClean` (which selects single items and can then be widened past
+ * its protection by `planDeletion`), this planner selects whole deletion
+ * groups, never includes a protected seq (user / context / recent / pinned),
+ * and meters every affected seq exactly once (`estimatedFreedTokens` equals
+ * the sum over unique `seqs`). It never mutates inputs and writes nothing.
+ *
+ * Strategies: `space` = biggest token groups first; `balanced` = rank sum of
+ * tokens-per-message and tail position; `cache` = latest surface position
+ * first (keeps the longest unchanged prefix). Default is `space`.
+ *
+ * @param events - current surface events, in surface order.
+ * @param items - priced items from {@link itemsFromSurface}.
+ * @param options - { targetTokens, strategy = 'space', protectRecent = 3,
+ *   pinnedSeqs = [], minCandidateTokens = 100, maxGroups = Infinity }.
+ * @returns a plan: chosen/groups in selection order, unique `seqs` in surface
+ *   order, merged `runs`, `pricing`, `estimatedFreedTokens`, `totalTokens`,
+ *   `remainingTokens`, `meetsTarget`, `candidates`, `blocked`, `impact`,
+ *   `strategyNote`, `protection`.
+ */
+export function planGroupedClean(events, items, options = {}) {
+  const evs = Array.isArray(events) ? events : []
+  const its = Array.isArray(items) ? items : []
+  const source = options !== null && typeof options === 'object' ? options : {}
+  const strategy = cleanupStrategy(source.strategy)
+  const built = buildCleanupGroups(evs, its, source)
+  const targetRaw = Number(source.targetTokens)
+  const targetTokens = source.targetTokens === undefined || source.targetTokens === null || !Number.isFinite(targetRaw)
+    ? 0
+    : Math.max(0, Math.floor(targetRaw))
+  const maxRaw = Number(source.maxGroups)
+  const maxGroups = source.maxGroups === undefined || source.maxGroups === null || !Number.isFinite(maxRaw) || maxRaw < 0
+    ? Number.POSITIVE_INFINITY
+    : Math.floor(maxRaw)
+  const ranked = rankCleanupGroups(built.eligible, strategy)
+  const selected = []
+  const selectedSeqSet = new Set()
+  const tokenBySeq = new Map()
+  let freed = 0
+  for (const group of ranked) {
+    if (freed >= targetTokens || selected.length >= maxGroups) break
+    let added = 0
+    for (const member of group.members) {
+      if (selectedSeqSet.has(member.seq)) continue
+      selectedSeqSet.add(member.seq)
+      tokenBySeq.set(member.seq, member.tokens)
+      added += member.tokens
+    }
+    selected.push(group)
+    freed += added
+  }
+
+  const eventIndexBySeq = new Map()
+  for (let index = 0; index < evs.length; index += 1) {
+    const event = evs[index]
+    if (event !== null && typeof event === 'object' && Number.isSafeInteger(event.seq)) eventIndexBySeq.set(event.seq, index)
+  }
+  const selectedIndices = [...selectedSeqSet]
+    .map((seq) => eventIndexBySeq.get(seq))
+    .filter(Number.isInteger)
+    .sort((a, b) => a - b)
+  const seqs = selectedIndices.map((index) => evs[index].seq)
+  const runs = cleanupRunsFromIndices(evs, selectedIndices)
+  const pricing = seqs.map((seq) => ({ seq, tokens: tokenBySeq.get(seq) ?? 0 }))
+  const totalTokens = its.reduce((sum, item) => sum
+    + (typeof item?.tokens === 'number' && Number.isFinite(item.tokens) ? item.tokens : 0), 0)
+  const firstIndex = selectedIndices.length > 0 ? selectedIndices[0] : undefined
+  let cachePrefixItems = 0
+  let cachePrefixTokens = 0
+  for (const item of its) {
+    if (item === null || typeof item !== 'object') continue
+    const itemIndex = eventIndexBySeq.get(item.seq)
+    const inPrefix = firstIndex === undefined || (Number.isInteger(itemIndex) && itemIndex < firstIndex)
+    if (!inPrefix) continue
+    cachePrefixItems += 1
+    if (typeof item.tokens === 'number' && Number.isFinite(item.tokens)) cachePrefixTokens += item.tokens
+  }
+  const turnSet = new Set()
+  for (const group of selected) {
+    for (const member of group.members) {
+      if (Number.isSafeInteger(member.turn)) turnSet.add(member.turn)
+    }
+  }
+  const turns = [...turnSet].sort((a, b) => a - b)
+  const remainingTokens = Math.max(0, totalTokens - freed)
+  const impact = {
+    seqs: seqs.slice(),
+    count: seqs.length,
+    firstSeq: seqs[0],
+    lastSeq: seqs[seqs.length - 1],
+    runs,
+    tombstones: runs.length,
+    turns,
+    turnCount: turns.length,
+    cachePrefixItems,
+    cachePrefixTokens,
+    cacheInvalidatedTokens: Math.max(0, totalTokens - cachePrefixTokens),
+    affectedTokens: freed,
+    remainingTokens,
+  }
+  return {
+    strategy,
+    strategyLabel: CLEANUP_STRATEGY_LABELS[strategy],
+    targetTokens,
+    chosen: selected.map((group) => group.seq),
+    groups: selected,
+    seqs,
+    runs,
+    pricing,
+    groupCount: selected.length,
+    count: seqs.length,
+    estimatedFreedTokens: freed,
+    totalTokens,
+    remainingTokens,
+    meetsTarget: freed >= targetTokens,
+    candidates: ranked,
+    blocked: built.blocked,
+    impact,
+    strategyNote: CLEANUP_STRATEGY_NOTES[strategy],
+    protection: built.protection,
+  }
+}
+
+/** Canonical, key-sorted JSON for object arguments; strings stay verbatim. */
+function cleanupCanonicalValue(value) {
+  if (Array.isArray(value)) return value.map((entry) => cleanupCanonicalValue(entry))
+  if (value !== null && typeof value === 'object') {
+    const out = {}
+    for (const key of Object.keys(value).sort()) out[key] = cleanupCanonicalValue(value[key])
+    return out
+  }
+  return value
+}
+
+/** The exact argument text used to decide whether two tool calls are identical. */
+function cleanupArgumentText(raw) {
+  if (typeof raw === 'string') return raw
+  if (raw === undefined) return ''
+  try {
+    return JSON.stringify(cleanupCanonicalValue(raw))
+  } catch {
+    return String(raw)
+  }
+}
+
+/** Best-effort parsed arguments; undefined when not an object. */
+function cleanupArguments(raw) {
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return raw
+  if (typeof raw !== 'string') return undefined
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Plain text content of one message (text blocks joined by newlines). */
+function cleanupMessageText(message) {
+  const content = message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const block of content) {
+    if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text)
+    }
+  }
+  return parts.join('\n')
+}
+
+/** Canonical output text/body of one visible tool result (used for exact-repeat checks). */
+function cleanupToolOutputKey(event) {
+  const message = event?.data?.message
+  const content = message?.content
+  if (content === undefined) return undefined
+  try {
+    return JSON.stringify([Boolean(event.data.error) || message.isError === true, cleanupCanonicalValue(content)])
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Flatten surface assistant tool-call blocks with parsed arguments, their own
+ * result seqs, and the exact repeat key (tool name + argument text + output
+ * body). Results are paired with the occurrence right after them, so a replay
+ * that reuses a callId with a different output does not look identical.
+ */
+function cleanupToolCallRecords(events, items) {
+  const visibleSeqs = new Set()
+  for (const item of items) {
+    if (item !== null && typeof item === 'object' && Number.isSafeInteger(item.seq)) visibleSeqs.add(item.seq)
+  }
+  const eventBySeq = new Map()
+  for (const event of events) {
+    if (event !== null && typeof event === 'object' && Number.isSafeInteger(event.seq)) eventBySeq.set(event.seq, event)
+  }
+  const resultsByCallId = new Map()
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]
+    if (event === null || typeof event !== 'object' || event.type !== 'tool/result') continue
+    if (!visibleSeqs.has(event.seq) || isAutoPlaceholder(event)) continue
+    const callId = event.data?.message?.toolCallId
+    if (typeof callId !== 'string' || callId.length === 0) continue
+    if (!resultsByCallId.has(callId)) resultsByCallId.set(callId, [])
+    resultsByCallId.get(callId).push({ seq: event.seq, position: index })
+  }
+  const records = []
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]
+    if (event === null || typeof event !== 'object' || event.type !== 'assistant/message') continue
+    if (!visibleSeqs.has(event.seq)) continue
+    const content = event.data?.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block === null || typeof block !== 'object' || block.type !== 'tool-call') continue
+      const callId = typeof block.id === 'string' && block.id.length > 0 ? block.id : undefined
+      const name = typeof block.name === 'string' && block.name.length > 0 ? block.name : undefined
+      if (callId === undefined || name === undefined) continue
+      const argumentText = cleanupArgumentText(block.arguments)
+      records.push({
+        callId,
+        name,
+        callKey: `${name}\u0000${argumentText}`,
+        exactKey: undefined,
+        outputKey: undefined,
+        args: cleanupArguments(block.arguments),
+        assistantSeq: event.seq,
+        position: index,
+        resultSeqs: [],
+      })
+    }
+  }
+  const occurrencesByCallId = new Map()
+  for (const record of records) {
+    if (!occurrencesByCallId.has(record.callId)) occurrencesByCallId.set(record.callId, [])
+    occurrencesByCallId.get(record.callId).push(record)
+  }
+  for (const [callId, occurrences] of occurrencesByCallId) {
+    const ordered = occurrences.slice().sort((a, b) => a.position - b.position)
+    const results = resultsByCallId.get(callId) ?? []
+    for (let index = 0; index < ordered.length; index += 1) {
+      const record = ordered[index]
+      const nextPosition = index + 1 < ordered.length ? ordered[index + 1].position : Number.POSITIVE_INFINITY
+      record.resultSeqs = results
+        .filter((result) => result.position > record.position && result.position < nextPosition)
+        .map((result) => result.seq)
+      if (record.resultSeqs.length === 0) continue
+      const keys = record.resultSeqs.map((seq) => cleanupToolOutputKey(eventBySeq.get(seq)))
+      if (keys.some((key) => key === undefined)) continue
+      record.outputKey = JSON.stringify(keys)
+      record.exactKey = `${record.callKey}\u0000${record.outputKey}`
+    }
+  }
+  return records
+}
+
+/** Normalize a file path from tool arguments for same-file comparisons. */
+function cleanupNormalizePath(value) {
+  return String(value).trim().replace(/\\/g, '/').replace(/^\.\//, '')
+}
+
+/** First non-empty string value among the known path keys. */
+function cleanupFilePath(args) {
+  for (const key of CLEANUP_REC_PATH_KEYS) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim()
+  }
+  return undefined
+}
+
+/** First finite number among the known keys (numeric strings are accepted). */
+function cleanupFirstNumber(args, keys) {
+  for (const key of keys) {
+    const value = args[key]
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (typeof value === 'string' && value.trim().length > 0) {
+      const parsed = Number(value)
+      if (Number.isFinite(parsed)) return parsed
+    }
+  }
+  return undefined
+}
+
+/**
+ * Normalize a read range to a half-open [start, end) interval.
+ * No range keys at all means the whole file (covers every finite range).
+ */
+function cleanupReadRange(args) {
+  const start = cleanupFirstNumber(args, CLEANUP_REC_START_KEYS)
+  const end = cleanupFirstNumber(args, CLEANUP_REC_END_KEYS)
+  const limit = cleanupFirstNumber(args, CLEANUP_REC_LIMIT_KEYS)
+  if (start === undefined && end === undefined && limit === undefined) {
+    return { start: 0, end: Number.POSITIVE_INFINITY, full: true }
+  }
+  const from = start ?? 0
+  if (end !== undefined) {
+    return { start: from, end: Math.max(from, end) + 1, full: false }
+  }
+  if (limit !== undefined) {
+    return { start: from, end: from + Math.max(0, limit), full: false }
+  }
+  return { start: from, end: Number.POSITIVE_INFINITY, full: false }
+}
+
+/** Whether the newer half-open range contains the older one. */
+function cleanupRangeCovers(newer, older) {
+  return newer.start <= older.start && newer.end >= older.end
+}
+
+/** Human-readable range for recommendation reasons. */
+function cleanupFormatRange(range) {
+  if (range.full) return '全文'
+  if (!Number.isFinite(range.end)) return `L${range.start} 起`
+  return `L${range.start}–L${Math.max(range.start, range.end - 1)}`
+}
+
+/**
+ * Rule-based, read-only cleanup suggestions.
+ *
+ * Rules (all hints only, never auto-deleted):
+ * - `duplicate-tool-call`: assistant tool-call blocks whose tool name, argument
+ *   text and result output are all exactly identical; the older call's group
+ *   is suggested. Same name+args with a different output is not a duplicate.
+ * - `duplicate-text`: assistant messages whose text content is exactly equal;
+ *   the older group is suggested.
+ * - `same-file-coverage`: a newer read of the same file whose normalized line
+ *   range contains an older read's range; the older read's group is suggested.
+ *
+ * Suggested groups go through the same protection rules (user / context /
+ * recent / pinned), so protected groups never appear. A group that matches
+ * more than one rule yields one hint (highest-priority rule) and lists the
+ * other rules in `alsoRules`. `estimatedFreedTokens` counts each group once.
+ *
+ * @param events - current surface events, in surface order.
+ * @param items - priced items from {@link itemsFromSurface}.
+ * @param options - { protectRecent = 3, pinnedSeqs = [], minTextChars = 1 }.
+ * @returns { hints, count, groupCount, recommendedSeqs, seqs,
+ *   estimatedFreedTokens, rules, readOnly: true }.
+ */
+export function recommendCleanup(events, items, options = {}) {
+  const evs = Array.isArray(events) ? events : []
+  const its = Array.isArray(items) ? items : []
+  const source = options !== null && typeof options === 'object' ? options : {}
+  const minTextRaw = Number(source.minTextChars)
+  const minTextChars = source.minTextChars === undefined || source.minTextChars === null || !Number.isFinite(minTextRaw)
+    ? 1
+    : Math.max(0, Math.floor(minTextRaw))
+  const built = buildCleanupGroups(evs, its, {
+    protectRecent: source.protectRecent,
+    pinnedSeqs: source.pinnedSeqs,
+    minCandidateTokens: 0,
+  })
+  const positionBySeq = new Map()
+  for (let index = 0; index < evs.length; index += 1) {
+    const event = evs[index]
+    if (event !== null && typeof event === 'object' && Number.isSafeInteger(event.seq)) positionBySeq.set(event.seq, index)
+  }
+  const itemBySeq = new Map()
+  for (const item of its) {
+    if (item !== null && typeof item === 'object' && Number.isSafeInteger(item.seq)) itemBySeq.set(item.seq, item)
+  }
+  const groupBySeq = new Map()
+  for (const group of built.groups) {
+    for (const seq of group.seqs) groupBySeq.set(seq, group)
+  }
+  const hintByGroup = new Map()
+  const addHint = (hint) => {
+    const existing = hintByGroup.get(hint.seq)
+    if (existing === undefined) {
+      hintByGroup.set(hint.seq, { ...hint, alsoRules: [] })
+      return
+    }
+    if (existing.rule === hint.rule) return
+    if (CLEANUP_REC_PRIORITY[hint.rule] < CLEANUP_REC_PRIORITY[existing.rule]) {
+      const merged = [...new Set([...(hint.alsoRules ?? []), ...existing.alsoRules, existing.rule])]
+      hintByGroup.set(hint.seq, { ...hint, alsoRules: merged })
+    } else if (!existing.alsoRules.includes(hint.rule)) {
+      existing.alsoRules.push(hint.rule)
+    }
+  }
+  const hintOf = (rule, label, group, targetSeq, keepSeq, relatedSeqs, reason) => ({
+    id: `hint-${rule}-${targetSeq}`,
+    rule,
+    label,
+    seq: group.seq,
+    targetSeqs: group.targetSeqs.slice(),
+    targetSeq,
+    seqs: group.seqs.slice(),
+    tokens: group.tokens,
+    freedTokens: group.tokens,
+    count: group.count,
+    keepSeq,
+    relatedSeqs: [...new Set(relatedSeqs.filter(Number.isSafeInteger))],
+    reason,
+    autoDelete: false,
+  })
+  const position = (seq) => positionBySeq.get(seq) ?? -1
+
+  const records = cleanupToolCallRecords(evs, its)
+  const callsByKey = new Map()
+  for (const record of records) {
+    if (record.exactKey === undefined) continue // no visible output: cannot prove an exact repeat
+    if (!callsByKey.has(record.exactKey)) callsByKey.set(record.exactKey, [])
+    callsByKey.get(record.exactKey).push(record)
+  }
+  for (const occurrences of callsByKey.values()) {
+    if (occurrences.length < 2) continue
+    const ordered = occurrences.slice().sort((a, b) => position(a.assistantSeq) - position(b.assistantSeq))
+    const latest = ordered[ordered.length - 1]
+    for (const older of ordered.slice(0, -1)) {
+      if (older.assistantSeq === latest.assistantSeq) continue
+      const group = groupBySeq.get(older.assistantSeq)
+      if (group === undefined || !group.eligible) continue
+      if (group.seqs.includes(latest.assistantSeq)) continue
+      addHint(hintOf(
+        'duplicate-tool-call', '完全相同的工具调用', group, older.assistantSeq, latest.assistantSeq,
+        [latest.assistantSeq],
+        `#${older.assistantSeq} 与 #${latest.assistantSeq} 调用了完全相同的工具 ${older.name}（参数与输出一致）；保留较新的 #${latest.assistantSeq}，较早的可考虑清理`,
+      ))
+    }
+  }
+
+  const texts = new Map()
+  for (const event of evs) {
+    if (event === null || typeof event !== 'object' || event.type !== 'assistant/message') continue
+    if (!itemBySeq.has(event.seq) || toolCallIdsOf(event).length > 0) continue
+    const text = cleanupMessageText(messageOf(event))
+    if (text.trim().length === 0) continue
+    if (text.length < minTextChars || (minTextChars > 1 && codePointLength(text) < minTextChars)) continue
+    if (!texts.has(text)) texts.set(text, [])
+    texts.get(text).push(event.seq)
+  }
+  for (const [text, seqList] of texts) {
+    if (seqList.length < 2) continue
+    const ordered = seqList.slice().sort((a, b) => position(a) - position(b))
+    const latest = ordered[ordered.length - 1]
+    for (const olderSeq of ordered.slice(0, -1)) {
+      if (olderSeq === latest) continue
+      const group = groupBySeq.get(olderSeq)
+      if (group === undefined || !group.eligible) continue
+      if (group.seqs.includes(latest)) continue
+      addHint(hintOf(
+        'duplicate-text', '完全相同的文本', group, olderSeq, latest,
+        [latest],
+        `#${olderSeq} 与 #${latest} 的文本内容完全相同（${codePointLength(text)} 字符）；保留较新的 #${latest}，较早的可考虑清理`,
+      ))
+    }
+  }
+
+  const readsByPath = new Map()
+  for (const record of records) {
+    if (record.resultSeqs.length === 0 || record.resultSeqs.some((seq) => {
+      const result = evs[position(seq)]
+      return result?.data?.error || result?.data?.message?.isError === true
+    })) continue
+    if (!CLEANUP_REC_READ_TOOL.test(record.name) || CLEANUP_REC_WRITE_TOOL.test(record.name)) continue
+    if (record.args === undefined) continue
+    const rawPath = cleanupFilePath(record.args)
+    if (rawPath === undefined) continue
+    const resultSeq = record.resultSeqs[0]
+    const path = cleanupNormalizePath(rawPath)
+    if (!readsByPath.has(path)) readsByPath.set(path, [])
+    readsByPath.get(path).push({
+      record,
+      displayPath: rawPath,
+      range: cleanupReadRange(record.args),
+      resultSeq,
+      position: position(resultSeq),
+    })
+  }
+  for (const reads of readsByPath.values()) {
+    reads.sort((a, b) => b.position - a.position)
+    for (let index = 1; index < reads.length; index += 1) {
+      const older = reads[index]
+      const group = groupBySeq.get(older.resultSeq)
+      if (group === undefined || !group.eligible) continue
+      let keep
+      for (let next = 0; next < index; next += 1) {
+        const newer = reads[next]
+        if (newer.position <= older.position || groupBySeq.get(newer.resultSeq) === group) continue
+        // Exact repeats belong to the duplicate-call rule. Changed output can
+        // still be suggested as a potentially superseded read.
+        if (newer.record.exactKey !== undefined && newer.record.exactKey === older.record.exactKey) continue
+        if (!cleanupRangeCovers(newer.range, older.range)) continue
+        keep = newer
+        break
+      }
+      if (keep === undefined) continue
+      addHint(hintOf(
+        'same-file-coverage', '同文件读取范围被较新读取覆盖', group, older.resultSeq, keep.resultSeq,
+        [keep.record.assistantSeq, keep.resultSeq],
+        `#${older.resultSeq} 与 #${keep.resultSeq} 读取同一文件 ${older.displayPath}；较新的读取（${cleanupFormatRange(keep.range)}）覆盖了较早的读取范围（${cleanupFormatRange(older.range)}），较早结果可考虑清理`,
+      ))
+    }
+  }
+
+  const hints = [...hintByGroup.values()]
+    .map(({ alsoRules, ...rest }) => (alsoRules.length > 0 ? { ...rest, alsoRules } : rest))
+    .sort((a, b) => b.tokens - a.tokens || position(a.targetSeq) - position(b.targetSeq) || a.seq - b.seq)
+  const seenGroups = new Set()
+  const recommendedSeqs = []
+  for (const hint of hints) {
+    if (seenGroups.has(hint.seq)) continue
+    seenGroups.add(hint.seq)
+    recommendedSeqs.push(hint.seq)
+  }
+  const union = []
+  const seenSeqs = new Set()
+  let freed = 0
+  for (const hint of hints) {
+    const group = groupBySeq.get(hint.seq)
+    if (group === undefined) continue
+    for (const member of group.members) {
+      if (seenSeqs.has(member.seq)) continue
+      seenSeqs.add(member.seq)
+      union.push(member.seq)
+      freed += member.tokens
+    }
+  }
+  union.sort((a, b) => position(a) - position(b))
+  const rules = { duplicateToolCall: 0, duplicateText: 0, sameFileCoverage: 0 }
+  for (const hint of hints) {
+    if (hint.rule === 'duplicate-tool-call') rules.duplicateToolCall += 1
+    else if (hint.rule === 'duplicate-text') rules.duplicateText += 1
+    else if (hint.rule === 'same-file-coverage') rules.sameFileCoverage += 1
+  }
+  return {
+    hints,
+    count: hints.length,
+    groupCount: recommendedSeqs.length,
+    recommendedSeqs,
+    seqs: union,
+    estimatedFreedTokens: freed,
+    rules,
+    readOnly: true,
+  }
+}
+
+const CLEANUP_RULE_LABELS = Object.freeze({
+  'duplicate-tool-call': '完全相同的工具调用',
+  'duplicate-text': '完全相同的文本',
+  'same-file-coverage': '同文件读取范围被较新读取覆盖',
+})
+
+/** Shorten a seq list for a preview line. */
+function cleanupSeqList(seqs, limit = 8) {
+  const list = Array.isArray(seqs) ? seqs : []
+  const shown = list.slice(0, limit).map((seq) => `#${seq}`).join(',')
+  return list.length > limit ? `${shown} 等 ${list.length} 条` : shown
+}
+
+/**
+ * Dry-run text for a grouped cleanup plan from {@link planGroupedClean}.
+ * Read-only preview: the caller decides whether to execute the groups.
+ */
+export function formatCleanupPlan(plan) {
+  const strategy = typeof plan?.strategy === 'string' ? plan.strategy : 'space'
+  const label = plan?.strategyLabel ?? CLEANUP_STRATEGY_LABELS[strategy] ?? strategy
+  const target = Number.isSafeInteger(plan?.targetTokens) ? plan.targetTokens.toLocaleString('en-US') : String(plan?.targetTokens ?? 0)
+  const groups = Array.isArray(plan?.groups) ? plan.groups : []
+  const blocked = Array.isArray(plan?.blocked) ? plan.blocked : []
+  const candidates = Array.isArray(plan?.candidates) ? plan.candidates : []
+  const lines = [`清理计划预览（策略：${label}，目标 ≈${target} tokens，按整组估算，未删除任何消息）：`]
+  if (groups.length === 0) {
+    if (blocked.length > 0) {
+      const counts = new Map()
+      for (const group of blocked) {
+        for (const block of Array.isArray(group?.blocks) ? group.blocks : []) {
+          counts.set(block.code, (counts.get(block.code) ?? 0) + 1)
+        }
+      }
+      const parts = []
+      const names = {
+        user: '含用户消息', context: '含上下文消息', system: '含系统消息',
+        pinned: '含已固定消息', recent: '含近期受保护消息', 'below-min-tokens': '低于阈值', unsupported: '不可成组删除',
+      }
+      for (const [code, count] of counts) parts.push(`${names[code] ?? code} ${count} 组`)
+      lines.push(`当前没有可选的清理组：${blocked.length} 组被跳过（${parts.join('、')}）；候选池 ${candidates.length} 组。`)
+    } else {
+      lines.push('当前没有可选的清理组：表面里没有可成组删除的工具/助手消息。')
+    }
+    lines.push('整组计划不会为了凑预算而删用户消息、最近消息或已固定（pin）的消息。')
+    lines.push('', '仅预览，未删除任何消息。')
+    return lines.join('\n')
+  }
+  const freed = Number.isSafeInteger(plan?.estimatedFreedTokens) ? plan.estimatedFreedTokens : 0
+  lines.push(`从 ${candidates.length} 个候选组里选中 ${groups.length} 组，共影响 ${Number.isSafeInteger(plan?.count) ? plan.count : 0} 条消息，预计释放 ≈${freed.toLocaleString('en-US')} tokens（按唯一受影响 seq 去重计量，启发式估算）。`)
+  const shown = groups.slice(0, 12)
+  for (const group of shown) {
+    const kind = group?.roles?.tool > 0 ? '工具组' : '助手消息'
+    const preview = typeof group?.preview === 'string' && group.preview.length > 0
+      ? group.preview.length > 60 ? `${group.preview.slice(0, 60)}…` : group.preview
+      : '（无预览）'
+    const extra = Array.isArray(group?.targetSeqs) && group.targetSeqs.length > 1
+      ? ` · 需按序删除 ${group.targetSeqs.map((seq) => `#${seq}`).join('→')}`
+      : ''
+    lines.push(`  #${group?.seq} ${kind} ${group?.count ?? 0} 条（${cleanupSeqList(group?.seqs)}）· ≈${(group?.tokens ?? 0).toLocaleString('en-US')} tok · ${preview}${extra}`)
+  }
+  if (groups.length > shown.length) lines.push(`  …另 ${groups.length - shown.length} 组未展开`)
+  const impact = plan?.impact
+  if (impact !== undefined && impact !== null) {
+    lines.push('', `影响范围：最早 #${impact.firstSeq}，最晚 #${impact.lastSeq}；涉及 ${impact.turnCount ?? 0} 轮（${Array.isArray(impact.turns) && impact.turns.length > 0 ? impact.turns.map((turn) => `turn ${turn}`).join('、') : '无'}）；将写入 ${impact.tombstones ?? 0} 段墓碑。`)
+    lines.push(`缓存尾部：保留未变前缀 ${impact.cachePrefixItems ?? 0} 条 ≈${(impact.cachePrefixTokens ?? 0).toLocaleString('en-US')} tok；失效范围估算 ≈${(impact.cacheInvalidatedTokens ?? 0).toLocaleString('en-US')} tok（仅按删除位置估计）。`)
+    lines.push(`清理后剩余 ≈${(impact.remainingTokens ?? plan?.remainingTokens ?? 0).toLocaleString('en-US')} tok（当前表面 ≈${(plan?.totalTokens ?? 0).toLocaleString('en-US')} tok）。`)
+  }
+  if (typeof plan?.strategyNote === 'string' && plan.strategyNote.length > 0) lines.push('', `策略：${plan.strategyNote}`)
+  const protection = plan?.protection
+  if (protection !== undefined && protection !== null) {
+    const pins = Array.isArray(protection.pinnedSeqs) && protection.pinnedSeqs.length > 0
+      ? `、固定 #${protection.pinnedSeqs.join(',#')}`
+      : ''
+    lines.push(`保护：用户/上下文消息、最近 ${protection.protectRecent ?? 0} 条${pins} 不可入选；组内任一消息受保护则整组跳过（本次跳过 ${blocked.length} 组）。`)
+  }
+  if (plan?.meetsTarget === false) {
+    const gap = Math.max(0, (plan?.targetTokens ?? 0) - freed)
+    lines.push('', `候选组不够：按该策略最多只能释放 ≈${freed.toLocaleString('en-US')} tokens，离目标还差 ≈${gap.toLocaleString('en-US')}。可放宽阈值/保护条数或换策略。`)
+  }
+  lines.push('', '仅预览，未删除任何消息；实际执行由 Host 按组校验后写入。')
+  return lines.join('\n')
+}
+
+/**
+ * Text for {@link recommendCleanup}: explicit read-only hints, never a
+ * deletion command and never an auto-delete promise.
+ */
+export function formatCleanupRecommendations(result) {
+  const hints = Array.isArray(result?.hints) ? result.hints : []
+  const lines = ['规则推荐（只读提示，不会自动删除）：']
+  if (hints.length === 0) {
+    lines.push('没有发现可推荐的清理项（规则：完全相同的工具调用 / 完全相同的文本 / 同文件读取范围被较新读取覆盖）。')
+    lines.push('仅提示，不会自动删除，也不会写入任何记录或台账。')
+    return lines.join('\n')
+  }
+  const freed = Number.isSafeInteger(result?.estimatedFreedTokens) ? result.estimatedFreedTokens : 0
+  lines.push(`发现 ${hints.length} 条提示，涉及 ${result?.groupCount ?? hints.length} 组消息，预计可释放 ≈${freed.toLocaleString('en-US')} tokens（按组去重估算，非实际账单）。`)
+  for (let index = 0; index < hints.length; index += 1) {
+    const hint = hints[index]
+    const label = hint?.label ?? CLEANUP_RULE_LABELS[hint?.rule] ?? hint?.rule ?? '建议'
+    const also = Array.isArray(hint?.alsoRules) && hint.alsoRules.length > 0
+      ? `；同组还命中：${hint.alsoRules.map((rule) => CLEANUP_RULE_LABELS[rule] ?? rule).join('、')}`
+      : ''
+    lines.push(`  ${index + 1}. [${label}] 代表 #${hint?.seq}（影响 ${cleanupSeqList(hint?.seqs)}，≈${(hint?.tokens ?? 0).toLocaleString('en-US')} tok）：${hint?.reason ?? ''}${also}`)
+  }
+  lines.push('', '以上仅是根据当前表面给出的提示，不会自动删除，也不会写入任何记录或台账；确认需要清理时请手动执行 /ctxmgr delete <代表序号> 或 /ctxmgr clean <预算>。')
+  return lines.join('\n')
+}
+// #endregion planner-v2

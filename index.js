@@ -26,9 +26,11 @@
  * - assistant tool groups: the assistant message, its tool calls, and its tool
  *   results are appended as one valid lifecycle at the tail.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { plainConfigOf } from './config.js'
+export { Config } from './config.js'
 import {
   addTurnTokens,
   autoPlaceholderText,
@@ -37,11 +39,13 @@ import {
   buildRecall,
   collectToolNames,
   deletedFromSurface,
+  estimateTextTokens,
   formatAutoBrief,
   formatAutoPreview,
   formatAutoStatus,
   formatBatches,
-  formatCleanPlan,
+  formatCleanupPlan,
+  formatCleanupRecommendations,
   isAutoPlaceholder,
   matchUndoBatches,
   foldSurface,
@@ -51,9 +55,11 @@ import {
   isTombstone,
   itemsFromSurface,
   planAutoPrune,
-  planClean,
+  planGroupedClean,
   planDeletion,
+  recommendCleanup,
   tombstoneData,
+  toolCallIdsOf,
   turnsFromSurface,
 } from './core.js'
 
@@ -125,6 +131,9 @@ const AUTO_RECORD_TYPE = 'plugin:context-manager/auto'
 const AUTO_PIN_TYPE = 'plugin:context-manager/auto-pin'
 /** Per-session auto-prune override written by `/ctxmgr auto on|off`. */
 const AUTO_SETTING_TYPE = 'plugin:context-manager/auto-setting'
+const PIN_TYPE = 'plugin:context-manager/pin'
+const cleanStrategies = ['space', 'balanced', 'cache']
+const lightenModes = ['metadata', 'head', 'edges']
 /** Upper bound on placeholders written in one pass; the rest follow on later requests. */
 const AUTO_MAX_PER_PASS = 40
 /** Normalized `autoPrune` config per plugin ctx (set in apply). */
@@ -138,7 +147,7 @@ function autoConfigOf(ctx) {
     minChars: 1000,
     preserveErrors: true,
     preserveNonText: true,
-    excludedTools: [],
+    excludedTools: ['skill', 'write', 'edit', 'task'],
     placeholderPreviewChars: 80,
   }
 }
@@ -163,32 +172,57 @@ function autoRecordsOf(session) {
       tokensAfter: Number.isSafeInteger(data.tokensAfter) ? data.tokensAfter : 0,
       freedTokens: Number.isSafeInteger(data.freedTokens) ? data.freedTokens : 0,
       batchId: typeof data.batchId === 'string' ? data.batchId : undefined,
+      mode: typeof data.mode === 'string' ? data.mode : undefined,
     })
   }
   return records
 }
 
 /** CallIds restored by the user; auto-prune never touches them again. */
-function autoPinnedCallIds(session) {
-  const pinned = new Set()
-  for (const event of session.snapshotEvents()) {
-    const record = pluginRecordOf(event)
-    if (record === undefined || record.type !== AUTO_PIN_TYPE) continue
-    const callId = record.data?.callId
-    if (typeof callId === 'string' && callId.length > 0) pinned.add(callId)
+const sessionIndexes = new WeakMap()
+function sessionIndex(session) {
+  let state = sessionIndexes.get(session)
+  if (state === undefined) {
+    state = { offset: 0, pins: new Set(), restoredCalls: new Set(), toolNames: new Map(), autoOverride: undefined }
+    sessionIndexes.set(session, state)
   }
-  return pinned
+  const events = session.snapshotEvents(state.offset)
+  for (const [id, name] of collectToolNames(events)) state.toolNames.set(id, name)
+  for (const event of events) {
+    const record = pluginRecordOf(event)
+    if (record?.type === AUTO_PIN_TYPE && typeof record.data?.callId === 'string') {
+      state.restoredCalls.add(record.data.callId)
+    } else if (record?.type === AUTO_SETTING_TYPE && typeof record.data?.enabled === 'boolean') {
+      state.autoOverride = record.data.enabled
+    } else if (record?.type === PIN_TYPE && typeof record.data?.pinned === 'boolean' && Array.isArray(record.data?.seqs)) {
+      for (const seq of record.data.seqs) {
+        if (!Number.isSafeInteger(seq) || seq < 0) continue
+        if (record.data.pinned) state.pins.add(seq)
+        else state.pins.delete(seq)
+      }
+    }
+  }
+  state.offset += events.length
+  return state
+}
+
+function autoPinnedCallIds(session, events = surfaceEventsSync(session)) {
+  const { restoredCalls, pins } = sessionIndex(session)
+  if (pins.size === 0) return restoredCalls
+  const calls = new Set(restoredCalls)
+  for (const event of events) {
+    if (!pins.has(event.seq)) continue
+    for (const id of toolCallIdsOf(event)) calls.add(id)
+    if (event.type === 'tool/result' && typeof event.data?.message?.toolCallId === 'string') {
+      calls.add(event.data.message.toolCallId)
+    }
+  }
+  return calls
 }
 
 /** Session override written by `/ctxmgr auto on|off`, or undefined when none. */
 function autoSessionOverride(session) {
-  let override
-  for (const event of session.snapshotEvents()) {
-    const record = pluginRecordOf(event)
-    if (record === undefined || record.type !== AUTO_SETTING_TYPE) continue
-    if (typeof record.data?.enabled === 'boolean') override = record.data.enabled
-  }
-  return override
+  return sessionIndex(session).autoOverride
 }
 
 /** Effective enabled state: session override first, patch default otherwise. */
@@ -295,6 +329,11 @@ function surfaceEventsSync(session) {
   return session.surface.nodes
     .map((seq) => session.eventAt(seq))
     .filter((event) => event !== undefined)
+}
+
+function surfaceMatches(session, events) {
+  const nodes = session.surface.nodes
+  return nodes.length === events.length && nodes.every((seq, index) => seq === events[index].seq)
 }
 
 /** Build an optional seq→tokens map from the token-meter service (when available). */
@@ -437,12 +476,14 @@ function durableQueue(ctx, session) {
       const op = record.data?.op
       const targetSeq = record.data?.targetSeq
       const batchId = record.data?.batchId
-      if ((op === 'delete' || op === 'clean' || op === 'restore' || op === 'delete-turn') && Number.isSafeInteger(targetSeq)) {
+      if (['delete', 'clean', 'restore', 'delete-turn', 'lighten'].includes(op) && Number.isSafeInteger(targetSeq)) {
         state.pending.set(record.seq, {
           recordSeq: record.seq,
           op,
           targetSeq,
           batchId: typeof batchId === 'string' ? batchId : undefined,
+          expectedSeqs: Array.isArray(record.data?.expectedSeqs) ? record.data.expectedSeqs : undefined,
+          mode: record.data?.mode,
         })
       }
     }
@@ -453,11 +494,12 @@ function durableQueue(ctx, session) {
 }
 
 /** Durably enqueue one operation; plugin records need no open turn/step. */
-function appendPending(session, op, targetSeq, batchId = undefined) {
+function appendPending(session, op, targetSeq, batchId = undefined, details = {}) {
   return appendPluginRecord(session, PENDING_TYPE, {
     op,
     targetSeq,
     ...typeof batchId === 'string' && batchId.length > 0 ? { batchId } : {},
+    ...details,
   })
 }
 
@@ -476,7 +518,8 @@ function appendBatchLedger(session, entry) {
     batchId: entry.batchId,
     op: entry.op,
     seqs: Array.isArray(entry.seqs) ? entry.seqs.slice(0, 200) : [],
-    tombstoneSeqs: Array.isArray(entry.tombstoneSeqs) ? entry.tombstoneSeqs.slice(0, 200) : [],
+    // Keep every undo reference, even if the displayed target list is capped.
+    tombstoneSeqs: Array.isArray(entry.tombstoneSeqs) ? entry.tombstoneSeqs : [],
     ...Number.isSafeInteger(entry.count) && entry.count > 0 ? { count: entry.count } : {},
     estimatedFreedTokens: Number.isSafeInteger(entry.estimatedFreedTokens) ? entry.estimatedFreedTokens : 0,
     result: entry.result,
@@ -570,6 +613,7 @@ async function compactSelection(ctx, agent, start, end) {
     if (nodes.indexOf(start) > nodes.indexOf(end)) {
       throw new Error('起始序号必须位于结束序号之前（按表面位置，不是数值大小）。')
     }
+    assertUnpinned(session, nodes.slice(nodes.indexOf(start), nodes.indexOf(end) + 1))
     const options = agent !== null && typeof agent === 'object'
       && agent.options !== null && typeof agent.options === 'object'
       ? agent.options
@@ -648,7 +692,15 @@ async function compactSelection(ctx, agent, start, end) {
 async function undoBatch(ctx, agent, batchId) {
   const session = liveSession(ctx, agent)
   const batches = batchesFromLog(ctx, session)
-  const matches = matchUndoBatches(batches, batchId)
+  // Idle batches replay one record at a time. Merge their successful fragments
+  // before resolving an id or only one fragment would be restorable.
+  const grouped = new Map()
+  for (const entry of matchUndoBatches(batches)) {
+    const prior = grouped.get(entry.batchId)
+    grouped.delete(entry.batchId)
+    grouped.set(entry.batchId, { ...entry, tombstoneSeqs: [...new Set([...(prior?.tombstoneSeqs ?? []), ...entry.tombstoneSeqs])] })
+  }
+  const matches = matchUndoBatches([...grouped.values()], batchId)
   const isNamed = typeof batchId === 'string' && batchId.length > 0
   if (isNamed && matches.length > 1 && !matches.some((entry) => entry.batchId === batchId)) {
     throw new Error(`批次前缀有歧义（匹配 ${matches.length} 条），请给更长的前缀或完整 batchId（/ctxmgr batches 查看台账）。`)
@@ -698,7 +750,7 @@ async function restoreBatchTarget(ctx, agent, session, target) {
   const short = target.batchId.slice(0, 8)
   return {
     text: `撤销批次 ${short}（${target.op}）：${result.text}`,
-    note: target.op === 'auto-prune'
+    note: target.op === 'auto-prune' || target.op === 'lighten'
       ? '被自动清理的工具结果会原位恢复（占位符被原内容替换，序号会变、位置不变）。'
       : '用户与上下文消息回到原位；助手内容与工具结果会追加到末尾（序号会变）。',
     batchId: target.batchId,
@@ -917,8 +969,8 @@ function autoPrunePass(ctx, agent, session, turn, step) {
     const plan = planAutoPrune(events, {
       currentTurn: turn,
       config: { ...base, enabled: true },
-      toolNames: collectToolNames(session.snapshotEvents()),
-      pinnedCallIds: autoPinnedCallIds(session),
+      toolNames: sessionIndex(session).toolNames,
+      pinnedCallIds: autoPinnedCallIds(session, events),
       maxCandidates: AUTO_MAX_PER_PASS,
     })
     if (plan.candidates.length === 0) return
@@ -930,33 +982,10 @@ function autoPrunePass(ctx, agent, session, turn, step) {
       try {
         const original = bySeq.get(candidate.seq)
         if (original === undefined || original.type !== 'tool/result') continue
-        const data = original.data
-        // DSH validates a tool-result rewrite by allowing ONLY message.content
-        // to differ; spread the payload and swap the content, nothing else.
-        const replacement = session.append('tool/result', {
-          ...data,
-          message: { ...data.message, content: candidate.placeholderContent },
-        }, {
-          surfaceOp: { op: 'replace', startSeq: candidate.seq, endSeq: candidate.seq },
-          sourceEventSeqs: [candidate.seq],
-        })
-        const placeholderSeq = replacement?.seq
-        if (!Number.isSafeInteger(placeholderSeq)) continue
+        const placeholderSeq = replaceToolResult(session, original, candidate, batchId)
         placeholderSeqs.push(placeholderSeq)
         originalSeqs.push(candidate.seq)
         freedTokens += candidate.freedTokens
-        appendPluginRecord(session, AUTO_RECORD_TYPE, {
-          placeholderSeq,
-          originalSeq: candidate.seq,
-          callId: candidate.callId,
-          tool: candidate.tool,
-          turn: candidate.turn,
-          charsBefore: candidate.charsBefore,
-          tokensBefore: candidate.tokensBefore,
-          tokensAfter: candidate.tokensAfter,
-          freedTokens: candidate.freedTokens,
-          batchId,
-        })
       } catch (error) {
         ctx.logger?.warn?.(`context-manager: auto-prune #${candidate.seq} 失败：${error instanceof Error ? error.message : String(error)}`)
       }
@@ -977,12 +1006,90 @@ function autoPrunePass(ctx, agent, session, turn, step) {
   }
 }
 
+function replaceToolResult(session, original, candidate, batchId) {
+  // Host accepts same-kind tool rewrites only when message.content changes.
+  const data = original.data
+  const replacement = session.append('tool/result', {
+    ...data, message: { ...data.message, content: candidate.placeholderContent },
+  }, {
+    surfaceOp: { op: 'replace', startSeq: original.seq, endSeq: original.seq },
+    sourceEventSeqs: [original.seq],
+  })
+  const placeholderSeq = replacement?.seq
+  if (!Number.isSafeInteger(placeholderSeq)) throw new Error('宿主未返回占位记录序号。')
+  appendPluginRecord(session, AUTO_RECORD_TYPE, {
+    placeholderSeq, originalSeq: original.seq, callId: candidate.callId, tool: candidate.tool,
+    turn: candidate.turn, charsBefore: candidate.charsBefore, tokensBefore: candidate.tokensBefore,
+    tokensAfter: candidate.tokensAfter, freedTokens: candidate.freedTokens, batchId,
+    ...candidate.mode === undefined ? {} : { mode: candidate.mode },
+  })
+  return placeholderSeq
+}
+
+function planLighten(session, seq, mode) {
+  if (!lightenModes.includes(mode)) throw new Error('轻量化模式须为 metadata、head 或 edges。')
+  if (!session.surface.nodes.includes(seq)) throw new Error(`#${seq} 已不在当前表面。`)
+  assertUnpinned(session, [seq])
+  const original = session.eventAt(seq)
+  const data = original?.data
+  const message = data?.message
+  const callId = message?.toolCallId
+  if (original?.type !== 'tool/result' || isAutoPlaceholder(original) || typeof callId !== 'string' || !callId) {
+    throw new Error('只支持尚未轻量化的有效工具结果。')
+  }
+  const content = message.content
+  if (data.error || message.isError === true || (typeof content !== 'string' && (!Array.isArray(content)
+    || !content.every((block) => block?.type === 'text' && typeof block.text === 'string')))) {
+    throw new Error('错误或含非文本块的工具结果不能轻量化。')
+  }
+  const text = typeof content === 'string' ? content : content.map((block) => block.text).join('\n')
+  const tool = sessionIndex(session).toolNames.get(callId) ?? message.toolName ?? 'tool'
+  const charsBefore = text.length
+  const tokensBefore = estimateTextTokens(text)
+  let summary = autoPlaceholderText({ tool, turn: data.turn, charsBefore, tokensBefore })
+  // Inspect bounded windows rather than materializing the full code-point array.
+  if (mode === 'head') summary += `\nhead: ${safeExcerpt(text.slice(0, 320))}${text.length > 320 ? '…' : ''}`
+  if (mode === 'edges') summary += `\nhead: ${safeExcerpt(text.slice(0, 160))}\n…\ntail: ${safeExcerpt(text.slice(-160))}`
+  const tokensAfter = estimateTextTokens(summary)
+  if (summary.length >= charsBefore || tokensAfter >= tokensBefore) throw new Error('选定模式不能减少这条工具结果的上下文占用。')
+  return { original, candidate: { mode, callId, tool, turn: data.turn, charsBefore, tokensBefore, tokensAfter,
+    freedTokens: tokensBefore - tokensAfter,
+    placeholderContent: typeof content === 'string' ? summary : [{ type: 'text', text: summary }] } }
+}
+
+function safeExcerpt(text) {
+  return text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '')
+}
+
+function applyLighten(session, seq, mode, batchId) {
+  const { original, candidate } = planLighten(session, seq, mode)
+  const placeholderSeq = replaceToolResult(session, original, candidate, batchId)
+  appendBatchLedger(session, { batchId, op: 'lighten', seqs: [seq], tombstoneSeqs: [placeholderSeq],
+    count: 1, estimatedFreedTokens: candidate.freedTokens, result: 'applied' })
+  return { text: `已轻量化 #${seq}，估算释放 ${candidate.freedTokens} tokens。可用 /ctxmgr restore ${placeholderSeq} 或 /ctxmgr undo-batch ${batchId.slice(0, 8)} 原位恢复。` }
+}
+
+function lightenMessage(ctx, agent, seq, mode = 'metadata') {
+  const session = liveSession(ctx, agent)
+  if (!Number.isSafeInteger(seq) || seq < 0) throw new Error('lighten 需要一个非负整数消息序号。')
+  planLighten(session, seq, mode)
+  const batchId = randomUUID()
+  const open = openStepOf(session)
+  if (open && seq < open.startSeq) return applyLighten(session, seq, mode, batchId)
+  if (durableQueue(ctx, session).some((entry) => entry.targetSeq === seq && entry.op === 'lighten')) {
+    return { text: `#${seq} 已在轻量化队列中。` }
+  }
+  if (!ensureAgentListener(ctx, agent)) throw new Error('当前会话无法排队，请重试。')
+  appendPending(session, 'lighten', seq, batchId, { mode })
+  return { text: `已排队轻量化 #${seq}，将在下一次请求前尝试执行。原始结果保留。` }
+}
+
 /** Snapshot the auto-prune state for status / brief output. */
 function autoStatusInfo(ctx, session) {
   const base = autoConfigOf(ctx)
   const override = autoSessionOverride(session)
   const enabled = override === undefined ? base.enabled === true : override
-  const records = autoRecordsOf(session)
+  const records = autoRecordsOf(session).filter((record) => record.mode === undefined)
   return {
     enabled,
     config: base,
@@ -1015,8 +1122,8 @@ async function autoPreviewCommand(ctx, agent) {
   const plan = planAutoPrune(events, {
     currentTurn,
     config: { ...base, enabled: true },
-    toolNames: collectToolNames(session.snapshotEvents()),
-    pinnedCallIds: autoPinnedCallIds(session),
+    toolNames: sessionIndex(session).toolNames,
+    pinnedCallIds: autoPinnedCallIds(session, events),
   })
   return { text: formatAutoPreview(plan, base), plan }
 }
@@ -1066,6 +1173,50 @@ async function listMessages(ctx, agent) {
   return { text: formatList(items, deleted, pending), items, deleted, pending }
 }
 
+function assertUnpinned(session, seqs) {
+  const { pins } = sessionIndex(session)
+  const blocked = seqs.find((seq) => pins.has(seq))
+  if (blocked !== undefined) throw new Error(`消息 #${blocked} 已锁定；请先解锁。`)
+}
+
+function assertTurnTargetsUnpinned(session, events, seqs) {
+  if (sessionIndex(session).pins.size === 0) return
+  assertUnpinned(session, seqs)
+  const checked = new Set()
+  for (const seq of seqs) {
+    if (checked.has(seq)) continue
+    const plan = planDeletion(events, seq)
+    if (!plan.ok) continue
+    const group = plan.runs.flatMap((run) => run.seqs)
+    assertUnpinned(session, group)
+    for (const member of group) checked.add(member)
+  }
+}
+
+function pinMessages(ctx, agent, seqs, pinned) {
+  const session = liveSession(ctx, agent)
+  if (pinned === undefined) {
+    const live = new Set(session.surface.nodes)
+    const pins = [...sessionIndex(session).pins].filter((seq) => live.has(seq)).sort((a, b) => a - b)
+    return { text: `${pins.length === 0 ? '当前会话没有已锁定消息。' : `已锁定：${pins.map((seq) => `#${seq}`).join('、')}`}\npins:${pins.join(',')}` }
+  }
+  const unique = [...new Set(seqs)]
+  if (unique.length === 0 || unique.some((seq) => !Number.isSafeInteger(seq) || seq < 0)) {
+    throw new Error('需要非负整数消息序号。')
+  }
+  if (pinned) {
+    const live = new Set(session.surface.nodes)
+    for (const seq of unique) {
+      const event = live.has(seq) ? session.eventAt(seq) : undefined
+      if (!event || isTombstone(event) || isAutoPlaceholder(event) || !['user/message', 'assistant/message', 'developer/message', 'tool/result'].includes(event.type)) {
+        throw new Error(`#${seq} 不是可锁定的当前上下文消息。`)
+      }
+    }
+  }
+  appendPluginRecord(session, PIN_TYPE, { seqs: unique, pinned })
+  return { text: `已${pinned ? '锁定' : '解锁'} ${unique.length} 条消息。` }
+}
+
 /** Delete one or more messages now when safe, otherwise queue them durably. */
 async function deleteMessages(ctx, agent, seqs, options = {}) {
   const unique = [...new Set(seqs)]
@@ -1077,10 +1228,13 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
     : randomUUID()
   const opName = typeof options.op === 'string' && options.op.length > 0 ? options.op : 'delete'
   const session = liveSession(ctx, agent)
-  const events = await readSurfaceEvents(ctx, session)
-  const tokensBySeq = buildTokensBySeq(ctx, session)
+  const events = options.events ?? await readSurfaceEvents(ctx, session)
+  if (options.events && !surfaceMatches(session, events)) throw new Error('上下文已变化，请重新预览。')
+  const tokensBySeq = options.tokensBySeq ?? buildTokensBySeq(ctx, session)
   const targets = []
+  const affected = new Set()
   for (const seq of unique) {
+    if (affected.has(seq)) continue
     const plan = planDeletion(events, seq)
     if (!plan.ok) {
       if (plan.reason === 'system') throw new Error('系统提示词不是可删除的对话消息。')
@@ -1093,19 +1247,20 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
       }
       throw new Error('这条消息不支持单独删除。')
     }
-    targets.push({ seq, plan })
+    const group = plan.runs.flatMap((run) => run.seqs)
+    assertUnpinned(session, group)
+    const expectedSeqs = group.filter((member) => !affected.has(member))
+    for (const member of group) affected.add(member)
+    targets.push({ seq, plan, expectedSeqs })
   }
   if (targets.length === 0) throw new Error('选中的消息都已不在当前模型上下文中。')
+  if (options.expectedSeqs && (options.expectedSeqs.length !== affected.size
+    || options.expectedSeqs.some((seq) => !affected.has(seq)))) throw new Error('清理范围已变化；请重新预览。')
 
   // Items are always priced (meter when available, else the local heuristic),
   // so the reported relief never collapses to 0 when the meter is absent.
   const tokensOfSeq = new Map(itemsFromSurface(events, tokensBySeq).map((item) => [item.seq, item.tokens ?? 0]))
-  let estimatedFreedTokens = 0
-  for (const target of targets) {
-    for (const run of target.plan.runs) {
-      for (const seq of run.seqs) estimatedFreedTokens += tokensOfSeq.get(seq) ?? 0
-    }
-  }
+  const estimatedFreedTokens = [...affected].reduce((sum, seq) => sum + (tokensOfSeq.get(seq) ?? 0), 0)
 
   const open = openStepOf(session)
   const touchesOpenStep = open !== undefined
@@ -1140,27 +1295,31 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
     }
   }
 
+  if (!ensureAgentListener(ctx, agent)) {
+    throw new Error('当前会话没有可用的 Agent 请求作用域，无法排队删除；请重试。')
+  }
   const queuedTargets = new Set(durableQueue(ctx, session)
     .filter((entry) => entry.op === 'delete' || entry.op === 'clean')
     .map((entry) => entry.targetSeq))
   let added = 0
+  const enqueued = new Set()
   for (const target of targets) {
     if (queuedTargets.has(target.seq)) continue
     // Keep "clean" in the pending record so replay can record the batch with the
     // operation the user actually ran, not a generic delete.
-    appendPending(session, opName === 'clean' ? 'clean' : 'delete', target.seq, batchId)
+    appendPending(session, opName === 'clean' ? 'clean' : 'delete', target.seq, batchId,
+      opName === 'clean' ? { expectedSeqs: target.expectedSeqs } : undefined)
     queuedTargets.add(target.seq)
+    for (const seq of target.expectedSeqs) enqueued.add(seq)
     added += 1
   }
-  if (!ensureAgentListener(ctx, agent)) {
-    throw new Error('当前会话没有可用的 Agent 请求作用域，无法排队删除；请重试。')
-  }
+  const queuedTokens = [...enqueued].reduce((sum, seq) => sum + (tokensOfSeq.get(seq) ?? 0), 0)
   return {
     text: added === 0
-      ? '选中的消息已在删除队列中，将在下一次请求开始时生效。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。'
-      : `已加入删除队列：${added} 条消息将在下一次请求开始时从模型上下文移除，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。批次 ${batchId.slice(0, 8)}，下一次请求生效后可用 /ctxmgr undo-batch 撤销。${added < targets.length ? `另有 ${targets.length - added} 条已在队列中，不重复入队。` : ''}重放时若某个序号已被更早的操作移除，会记为「跳过」而不是报错。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。`,
-    count: added,
-    estimatedFreedTokens,
+      ? '选中的目标已在删除队列中，没有重复入队。'
+      : `已排队 ${added} 个目标，涉及 ${enqueued.size} 条消息，估算最多释放 ${queuedTokens.toLocaleString('en-US')} tokens。将在下一次请求前校验并尝试移除；原始日志保留。批次 ${batchId.slice(0, 8)}，生效后可用 /ctxmgr undo-batch 撤销。${added < targets.length ? `另有 ${targets.length - added} 个目标已排队。` : ''}`,
+    count: enqueued.size,
+    estimatedFreedTokens: queuedTokens,
     batchId,
     queued: true,
   }
@@ -1169,36 +1328,59 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
 /** Token-budget cleanup: plan candidates, then preview or delete them via the normal pipeline. */
 async function cleanMessages(ctx, agent, targetTokens, options) {
   const session = liveSession(ctx, agent)
-  const events = await readSurfaceEvents(ctx, session)
+  if (!Number.isSafeInteger(targetTokens) || targetTokens <= 0) throw new Error('目标 token 数必须是正整数。')
+  for (const value of [options?.minCandidateTokens, options?.protectRecent]) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) throw new Error('清理阈值和保护条数必须为非负整数。')
+  }
+  if (options?.strategy !== undefined && !cleanStrategies.includes(options.strategy)) throw new Error('未知清理策略。')
+  // Use the same live surface as the writer; no async yield between pricing,
+  // preview validation and scheduling the exact selected targets.
+  const events = surfaceEventsSync(session)
   const tokensBySeq = buildTokensBySeq(ctx, session)
   const items = itemsFromSurface(events, tokensBySeq)
-  const cleanPlan = planClean(items, targetTokens, options)
+  const cleanPlan = planGroupedClean(events, items, {
+    ...options, targetTokens, strategy: options?.strategy ?? 'space', pinnedSeqs: sessionIndex(session).pins,
+  })
+  const previewId = createHash('sha256').update(JSON.stringify([
+    session.id, targetTokens, cleanPlan.strategy, options?.protectRecent ?? 3,
+    options?.minCandidateTokens ?? 100, events.map((event) => event.seq), cleanPlan.pricing,
+  ])).digest('hex').slice(0, 32)
   if (options?.dryRun === true) {
     // Preview only: nothing is deleted and no ledger entry is written, so a
     // dry run never pollutes the audit trail.
     return {
-      text: formatCleanPlan(cleanPlan, targetTokens),
+      text: `${formatCleanupPlan(cleanPlan)}${cleanPlan.count > 0 ? `\nplan:${previewId}` : ''}`,
       count: 0,
       estimatedFreedTokens: cleanPlan.estimatedFreedTokens,
       queued: false,
       dryRun: true,
     }
   }
+  if (options?.expect !== undefined && options.expect !== previewId) throw new Error('预览已过期或参数已变化；请重新预览。')
   if (cleanPlan.chosen.length === 0) {
     return {
-      text: '没有可清理的消息（只有用户/上下文消息，或剩余消息都太小、太新被保护）。token 数为启发式估算，实际可能略少。',
+      text: '没有可清理的整组消息：剩余消息可能受保护、已锁定或低于最小候选阈值。',
       count: 0,
       estimatedFreedTokens: 0,
       queued: false,
     }
   }
-  const result = await deleteMessages(ctx, agent, cleanPlan.chosen, { op: 'clean' })
+  const targets = cleanPlan.groups.flatMap((group) => group.targetSeqs)
+  const result = await deleteMessages(ctx, agent, targets, { op: 'clean', events, tokensBySeq, expectedSeqs: cleanPlan.seqs })
   return {
-    text: `clean：目标 ${targetTokens.toLocaleString('en-US')} tokens，实际估算释放约 ${result.estimatedFreedTokens.toLocaleString('en-US')} tokens（token 数为启发式估算）。${result.text}`,
+    text: `clean：目标 ${targetTokens.toLocaleString('en-US')} tokens。${result.text}`,
     count: result.count,
     estimatedFreedTokens: result.estimatedFreedTokens,
     queued: result.queued,
   }
+}
+
+function recommendMessages(ctx, agent) {
+  const session = liveSession(ctx, agent)
+  const events = surfaceEventsSync(session)
+  const items = itemsFromSurface(events, buildTokensBySeq(ctx, session))
+  const result = recommendCleanup(events, items, { pinnedSeqs: sessionIndex(session).pins })
+  return { text: formatCleanupRecommendations(result) }
 }
 
 /** Queue one or more tombstones for restore at the next request. */
@@ -1359,6 +1541,7 @@ async function deleteTurns(ctx, agent, turnNums, options = {}) {
     targets.push(turn)
   }
   if (targets.length === 0) throw new Error('选中的轮都已不在当前上下文中。')
+  assertTurnTargetsUnpinned(session, events, targets.flatMap((turn) => turn.seqs))
 
   const estimatedFreedTokens = targets.reduce((total, turn) => total + (turn.tokens ?? 0), 0)
 
@@ -1428,9 +1611,11 @@ async function deleteTurns(ctx, agent, turnNums, options = {}) {
  */
 function deleteTurnNow(session, turnNum, curTurn, curStep, batchId = undefined) {
   const bySeq = new Map(session.snapshotEvents().map((event) => [event.seq, event]))
-  const turn = turnsFromSurface(surfaceEventsSync(session), bySeq)
+  const events = surfaceEventsSync(session)
+  const turn = turnsFromSurface(events, bySeq)
     .find((entry) => entry.turn === turnNum)
   if (turn === undefined || turn.seqs.length === 0) return null
+  assertTurnTargetsUnpinned(session, events, turn.seqs)
   const planned = new Set()
   const tombstoneSeqs = []
   let count = 0
@@ -1489,6 +1674,13 @@ function applyQueuedOperations(ctx, agent, turn, step) {
         // a queued budget clean must not read as a plain delete afterwards.
         const ledgerOp = entry.op === 'clean' ? 'clean' : 'delete'
         const plan = planDeletion(surfaceEventsSync(session), entry.targetSeq)
+        const affected = plan.ok ? plan.runs.flatMap((run) => run.seqs) : []
+        if (plan.ok) assertUnpinned(session, affected)
+        if (plan.ok && entry.expectedSeqs && (entry.expectedSeqs.length !== affected.length
+          || entry.expectedSeqs.some((seq, index) => seq !== affected[index]))) {
+          appendAck(session, entry.recordSeq, 'skipped', '清理组已经变化，请重新预览。')
+          continue
+        }
         if (!plan.ok) {
           appendAck(session, entry.recordSeq, 'skipped', `target #${entry.targetSeq} ${plan.reason}`)
           appendBatchLedger(session, {
@@ -1538,6 +1730,9 @@ function applyQueuedOperations(ctx, agent, turn, step) {
             result: 'applied',
           })
         }
+      } else if (entry.op === 'lighten') {
+        applyLighten(session, entry.targetSeq, entry.mode, entry.batchId ?? `pending-${entry.recordSeq}`)
+        appendAck(session, entry.recordSeq, 'applied')
       } else {
         restoreOne(session, entry.targetSeq, turn, step)
         appendAck(session, entry.recordSeq, 'applied')
@@ -1630,6 +1825,15 @@ function parseCommand(rawInput) {
     const parsed = { op: 'clean', targetTokens: Number(values[0]), dryRun: false }
     for (let index = 1; index < values.length; index += 1) {
       const flag = values[index].toLowerCase()
+      if (flag === '--strategy' || flag === '--expect') {
+        const next = values[++index]
+        const isStrategy = flag === '--strategy'
+        if (isStrategy ? !cleanStrategies.includes(next) : !/^[a-f0-9]{32}$/.test(next ?? '')) {
+          return { op: 'invalid', reason: isStrategy ? '--strategy 需要 space、balanced 或 cache。' : '--expect 需要预览返回的计划编号。' }
+        }
+        parsed[isStrategy ? 'strategy' : 'expect'] = next
+        continue
+      }
       if (flag === '--dry-run' || flag === '--dryrun' || flag === '-d' || flag === 'dryrun' || flag === '预览') {
         parsed.dryRun = true
         continue
@@ -1659,6 +1863,21 @@ function parseCommand(rawInput) {
     }
     return parsed
   }
+  if (head === 'pins' || head === 'recommend') {
+    return parts.length === 1 ? { op: head } : { op: 'invalid', reason: `${head} 不接受参数。` }
+  }
+  if (head === 'pin' || head === 'unpin') {
+    const values = text.slice(head.length).trim().split(/[\s,]+/).filter(Boolean)
+    if (!values.length || values.some((value) => !/^\d+$/.test(value))) return { op: 'invalid', reason: `${head} 需要消息序号。` }
+    return { op: head, seqs: values.map(Number) }
+  }
+  if (head === 'lighten') {
+    const [, seq, mode = 'metadata'] = parts
+    if (parts.length > 3 || !/^\d+$/.test(seq ?? '') || !lightenModes.includes(mode)) {
+      return { op: 'invalid', reason: '用法：lighten <序号> [metadata|head|edges]。' }
+    }
+    return { op: head, seq: Number(seq), mode }
+  }
   if (head === 'compact') {
     const rest = text.slice(head.length).trim()
     const values = rest.length === 0 ? [] : rest.split(/[,\s]+/).filter(Boolean)
@@ -1686,10 +1905,13 @@ function parseCommand(rawInput) {
 }
 
 export function apply(ctx, config) {
-  autoConfigs.set(ctx, autoPruneConfig(config, ctx.logger))
-  // Read the patch switch once per activation: it only decides whether the client
-  // half hides transcript rows, never how deletions, tombstones or the queue work.
-  const syncTranscript = syncTranscriptEnabled(config, ctx.logger)
+  let syncTranscript
+  const refreshConfig = () => {
+    const plain = plainConfigOf(config)
+    autoConfigs.set(ctx, autoPruneConfig(plain, ctx.logger))
+    syncTranscript = syncTranscriptEnabled(plain, ctx.logger)
+  }
+  refreshConfig()
   const stampSessionSettings = (session) => {
     if (session === undefined || session === null || typeof session.id !== 'string') return
     try {
@@ -1706,6 +1928,10 @@ export function apply(ctx, config) {
     for (const liveSession of ctx.sessions.list()) stampSessionSettings(liveSession)
     return () => {}
   }, 'context-manager: transcript sync settings')
+  const stopConfig = ctx.on('loader/volatile-update', () => {
+    refreshConfig()
+    for (const liveSession of ctx.sessions.list()) stampSessionSettings(liveSession)
+  })
   const stopCreated = ctx.on('agent/created', (payload) => {
     if (payload === undefined) return
     ensureAgentListener(ctx, payload.agent)
@@ -1719,7 +1945,7 @@ export function apply(ctx, config) {
   const command = ctx.commands.register({
     name: 'ctxmgr',
     description: '列出、批量删除或恢复当前会话中的单条消息，并按轮删除整轮对话，支持按 token 预算自动清理、可选的后台自动清理旧工具结果（仅移出/恢复/占位模型上下文，保留原始日志）。',
-    input: { hint: 'list | turns | delete <序号,...> | deleteturn <轮号,...> | clean <目标tokens> [--dry-run] [--min n] [--protect n] | compact <起序号> <止序号> | batches | undo-batch [batchId] | restore <删除记录序号,...> | auto [status|preview|on|off|undo]' },
+    input: { hint: 'list | turns | delete <序号,...> | deleteturn <轮号,...> | clean <目标tokens> [--dry-run] [--strategy space|balanced|cache] | recommend | pin <序号,...> | unpin <序号,...> | pins | lighten <序号> [metadata|head|edges] | compact <起序号> <止序号> | batches | undo-batch [batchId] | restore <记录序号,...> | auto [status|preview|on|off|undo]' },
     recordInput: false,
     async handler(invocation) {
       try {
@@ -1748,9 +1974,16 @@ export function apply(ctx, config) {
             dryRun: parsed.dryRun === true,
             minCandidateTokens: parsed.minCandidateTokens,
             protectRecent: parsed.protectRecent,
+            strategy: parsed.strategy,
+            expect: parsed.expect,
           })
           return { kind: 'success', text: result.text }
         }
+        if (parsed.op === 'recommend') return { kind: 'success', ...recommendMessages(ctx, invocation.agent) }
+        if (parsed.op === 'pins' || parsed.op === 'pin' || parsed.op === 'unpin') {
+          return { kind: 'success', ...pinMessages(ctx, invocation.agent, parsed.seqs, parsed.op === 'pins' ? undefined : parsed.op === 'pin') }
+        }
+        if (parsed.op === 'lighten') return { kind: 'success', ...lightenMessage(ctx, invocation.agent, parsed.seq, parsed.mode) }
         if (parsed.op === 'compact') {
           const result = await compactSelection(ctx, invocation.agent, parsed.start, parsed.end)
           return { kind: 'success', text: result.text }
@@ -1800,13 +2033,13 @@ export function apply(ctx, config) {
 
   const tool = ctx.tools.register({
     name: 'context_manager',
-    description: 'Manage the model context of the current session. Actions: list (current messages with estimated tokens plus deleted records and queued operations), list-turns (conversation turns with turn numbers), delete (message seqs; any tool results tied to an assistant message that calls tools go with it), delete-turns (whole turns: the user prompt, the assistant work and reply, and that turn\'s injected context), compact (summarize exactly one user-selected surface span via the official ctx.compaction.compactRegion; only the named range, never a global threshold), clean (token-budget cleanup: automatically picks large tool/assistant messages ranked by estimated tokens descending, until target tokens are freed; user messages and the most recent messages are protected, and the planner reuses the same delete pipeline), restore (tombstone seqs from list; user/context restores at its original position, assistant content is appended at the tail). Typical uses: roll back to the start of a turn by deleting that turn and the ones after it, or drop noisy messages that no longer matter. All token figures are estimates: ASCII text prices at 4 characters per token, CJK/full-width characters at about one token each, and dense JSON stays approximate. `clean` accepts `dryRun: true` to preview what a budget clean would remove (seqs + estimated tokens) without deleting anything. Deletion only affects later model requests; the raw session log and chat transcript are retained. Operations that cannot run safely yet are recorded durably in the session log and applied when the next step starts, surviving restarts. Use only when the user explicitly asks. Requires a live session.',
+    description: 'Manage model context in the current live session. Use only when explicitly requested. list/list-turns inspect context; recommend gives read-only rule-based suggestions; clean plans tool/assistant groups under a token budget (dryRun previews, optional expect checks preview id; user/context/recent/locked messages are protected). pin/unpin/pins manage per-session message locks. lighten replaces one plain-text tool result in place with a recoverable placeholder. delete removes associated tool groups; delete-turns removes whole turns; compact summarizes only the selected span. restore and undo-batch recover retained content where supported. Operations may queue until the next request. Raw logs are retained; token and prefix-impact figures are estimates, not billing predictions.',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'list-turns', 'delete', 'delete-turns', 'clean', 'compact', 'batches', 'undo-batch', 'restore'],
+          enum: ['list', 'list-turns', 'delete', 'delete-turns', 'clean', 'compact', 'batches', 'undo-batch', 'restore', 'recommend', 'pins', 'pin', 'unpin', 'lighten'],
           description: 'list messages, list conversation turns, delete message seqs, delete whole turns by turn number, clean by token budget, list the batch audit ledger, undo a batch, or restore tombstone seqs.',
         },
         seq: {
@@ -1824,7 +2057,7 @@ export function apply(ctx, config) {
         },
         minCandidateTokens: {
           type: 'integer',
-          description: 'For clean: optional minimum estimated tokens for a message to be considered a candidate (default 100).',
+           description: 'For clean: minimum estimated tokens for a candidate group (default 100).',
         },
         protectRecent: {
           type: 'integer',
@@ -1834,6 +2067,9 @@ export function apply(ctx, config) {
           type: 'boolean',
           description: 'For clean: preview only — lists the seqs and estimated tokens a confirmed clean would remove, deletes nothing and writes no ledger entry.',
         },
+        strategy: { type: 'string', enum: cleanStrategies, description: 'For clean: prioritize space (default), balance, or prefer tail groups for prefix preservation.' },
+        expect: { type: 'string', description: 'For clean: optional preview id; rejects a changed plan.' },
+        mode: { type: 'string', enum: lightenModes, description: 'For lighten: metadata only (default), head excerpt, or head/tail excerpts.' },
         batchId: {
           type: 'string',
           description: 'For undo-batch: optional batch id (or unambiguous prefix) from the ledger; omit to undo the most recent applied batch.',
@@ -1895,6 +2131,8 @@ export function apply(ctx, config) {
           dryRun: args?.dryRun === true,
           minCandidateTokens: args?.minCandidateTokens,
           protectRecent: args?.protectRecent,
+          strategy: args?.strategy,
+          expect: args?.expect,
         })
         return { ok: true, text: result.text }
       }
@@ -1919,7 +2157,12 @@ export function apply(ctx, config) {
         const result = await restoreMessages(ctx, exec.agent, list)
         return { ok: true, text: result.text }
       }
-      throw new Error('action 必须是 list、list-turns、delete、delete-turns、clean、compact、batches、undo-batch 或 restore。')
+      if (action === 'recommend') return { ok: true, ...recommendMessages(ctx, exec.agent) }
+      if (action === 'pins' || action === 'pin' || action === 'unpin') {
+        return { ok: true, ...pinMessages(ctx, exec.agent, list, action === 'pins' ? undefined : action === 'pin') }
+      }
+      if (action === 'lighten') return { ok: true, ...lightenMessage(ctx, exec.agent, list.length === 1 ? list[0] : undefined, args?.mode) }
+      throw new Error('未知的上下文管理 action。')
     },
   })
 
@@ -1927,6 +2170,7 @@ export function apply(ctx, config) {
     tool()
     command()
     for (const dispose of autoCommands) dispose()
+    stopConfig()
     stopCreated()
     const agentListeners = listenerRegistry(ctx)
     for (const entry of [...agentListeners.values()]) {

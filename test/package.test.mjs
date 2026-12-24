@@ -54,6 +54,7 @@ test('files whitelist covers every runtime entry and the entry exists', () => {
   const required = [
     'index.js',
     'client.js',
+    'config.js',
     'core.js',
     'cordis.patch.yml',
     'icon.svg',

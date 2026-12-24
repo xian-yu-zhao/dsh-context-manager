@@ -451,7 +451,7 @@ const RECALL_ACK_TYPES = Object.freeze([
   'plugin:message-manager/ack',
 ])
 /** Queue operations a transcript card knows how to describe. */
-const RECALL_PENDING_OPS = Object.freeze(['delete', 'clean', 'restore', 'delete-turn'])
+const RECALL_PENDING_OPS = Object.freeze(['delete', 'clean', 'restore', 'delete-turn', 'lighten'])
 
 /**
  * Normalize one session window exactly like {@link hiddenTranscriptEntries}:
@@ -780,6 +780,7 @@ function pendingRecallCards(input) {
       system: '系统',
       emptyMessage: '（空消息）',
       failed: '操作失败',
+      noResponse: '未收到 Host 的确认结果（响应缺失或格式异常）；请刷新核对当前状态后再决定是否重试。',
       deleted: '已删除 {count} 条消息。',
       restoreQueued: '已加入恢复队列：{count} 条将在下一回合恢复。',
       busy: '正在处理…',
@@ -823,7 +824,66 @@ function pendingRecallCards(input) {
       filterRole: '只看 {role}',
       filterEmpty: '没有符合过滤条件的消息。',
       filterCount: '显示 {shown}/{total}',
+      searchPlaceholder: '搜索序号、内容或工具名',
+      searchLabel: '搜索消息',
+      sortLabel: '排序',
+      sortConversation: '对话顺序',
+      sortTokensDesc: 'token 从高到低',
+      sortTokensAsc: 'token 从低到高',
+      toolFilterLabel: '工具',
+      toolFilterAll: '全部工具',
+      hiddenSelected: '另有 {count} 条已选不在当前视图',
+      clearHiddenSelection: '清除隐藏选择',
+      selectAllUnavailable: '当前没有可选中的可见行',
+      toolNameMeta: '工具 {name}',
       protectedChip: '受保护',
+      lockedChip: '已锁定',
+      lockedHint: '已锁定：不会进入清理、轻量化或删除操作；解锁后恢复可选',
+      pinnedRow: '已锁定，先解锁才能删除',
+      pinThis: '锁定（清理、轻量化、删除都会跳过）',
+      unpinThis: '解除锁定',
+      pinPlaceholder: '占位符行不可锁定（请先恢复原内容）',
+      pinnedBlocked: '消息已锁定，先解锁。',
+      pinnedDone: '已锁定 #{seq}。',
+      unpinnedDone: '已解除锁定 #{seq}。',
+      cleanTitle: '清理工作台',
+      cleanSummary: '策略：{strategy} · 预算 {budget} · 已锁定 {pinned}',
+      cleanStrategy: '策略',
+      cleanStrategy_space: '空间优先',
+      cleanStrategy_balanced: '均衡',
+      cleanStrategy_cache: '缓存优先',
+      cleanStrategyNote_space: '空间优先：按整组可释放的估算 token 从大到小选，优先用更少的组释放更多空间。',
+      cleanStrategyNote_balanced: '均衡：兼顾整组释放量与保留靠前内容，两项排名相加后从优选择。',
+      cleanStrategyNote_cache: '缓存优先：优先清理靠后的组，让未变化的前缀尽量长（只按删除位置启发式估算，不估算真实缓存或账单）。',
+      cleanPolicy: '预算清理以关联组为单位，保留用户消息、最近三条及已锁定消息。',
+      cleanEstimateNote: '预算与释放量都是启发式估算，不是真实账单；预览与执行结果以 Host 原文为准。',
+      cleanExecute: '执行清理',
+      cleanExecuteHint: '按最近一次预览的计划执行一次（带 plan 校验）',
+      cleanNeedPreview: '请先预览；预算或策略变化后需要重新预览',
+      cleanPreviewResult: '预览结果（Host 原文）',
+      cleanPreviewStale: '预算或策略已变化，请重新预览；当前预览不能再执行。',
+      cleanPreviewConsumed: '这次预览已用于一次执行尝试；如需再次执行，请重新预览。',
+      cleanNoPlan: '本次预览没有返回可执行的计划编号（例如当前没有可清理的组），因此只能查看、不能执行；调整预算或策略后可重新预览。',
+      cleanPreviewNoText: 'Host 未返回预览文本，请重试。',
+      recommendTitle: '规则建议',
+      recommendLoad: '获取建议（只读）',
+      recommendRefresh: '刷新建议',
+      recommendEmpty: 'Host 未返回建议内容。',
+      lighten: '轻量化这条工具结果',
+      lightenModeLabel: '轻量化模式',
+      lightenMode_metadata: 'metadata · 仅元数据（默认，最保守）',
+      lightenMode_head: 'head · 保留开头最多 320 字符',
+      lightenMode_edges: 'edges · 保留首尾各最多 160 字符',
+      lightenHint: '只替换模型上下文里的工具结果文本，原始日志保留；可撤销/恢复。',
+      lightenConfirm: '确认轻量化',
+      lightenAlready: '已轻量化或已是自动清理占位符',
+      lightenOnlyTool: '只支持工具结果',
+      lightenErrorResult: '错误结果不能轻量化',
+      lightenNotPlain: '含非文本块的工具结果不能轻量化',
+      lightenQueued: '已提交轻量化 #{seq}。',
+      lightenedWithMode: '已轻量化 · {mode}',
+      autoPrunedChip: '已自动清理',
+      lightenedTitle: '这条工具结果已被占位符替换；原内容保留在会话日志，可通过恢复/撤销找回',
       recallChip: '可召回 #{seq}',
       userTokens: '用户 tokens（保护）：{tokens}',
       tokenSuffix: '≈{tokens} tok',
@@ -834,7 +894,7 @@ function pendingRecallCards(input) {
       batchLabel: '批次 {id}',
       cleanBudget: '预算',
       cleanInvalid: '请输入正整数 token 预算。',
-      cleanPreview: '预览',
+      cleanPreview: '预览（只读）',
       cleanPreviewDone: '按预算清理预览完成，未删除任何消息（目标 ≈{tokens} tokens）。',
       recallTitle: '已移出 {count} 条',
       recallGroups: '· {count} 处',
@@ -842,6 +902,7 @@ function pendingRecallCards(input) {
       recallExpand: '展开明细',
       recallCollapse: '收起明细',
       recallPending: '已排队 · {count} 条 · 下一回合生效',
+      recallPendingLighten: '待轻量化 · {count} 条 · 下一回合生效',
       recallQueued: '已排队 · 下一回合生效',
       recallRestore: '↩ 恢复',
       recallUnrestorable: '不可恢复',
@@ -853,6 +914,7 @@ function pendingRecallCards(input) {
       pendingOpClean: '按 token 清理',
       pendingOpRestore: '恢复',
       pendingOpDeleteTurn: '整轮删除',
+      pendingOpLighten: '轻量化',
     }
 
     const en = {
@@ -876,6 +938,7 @@ function pendingRecallCards(input) {
       system: 'System',
       emptyMessage: '(empty)',
       failed: 'Operation failed',
+      noResponse: 'The Host did not confirm the result (missing or malformed response); refresh to verify the state before retrying.',
       deleted: 'Deleted {count} messages.',
       restoreQueued: 'Queued {count} message(s) for restore on the next turn.',
       busy: 'Working…',
@@ -919,7 +982,66 @@ function pendingRecallCards(input) {
       filterRole: '{role} only',
       filterEmpty: 'No messages match the filter.',
       filterCount: 'showing {shown}/{total}',
+      searchPlaceholder: 'Search seq, content, or tool',
+      searchLabel: 'Search messages',
+      sortLabel: 'Sort',
+      sortConversation: 'Conversation order',
+      sortTokensDesc: 'Tokens high → low',
+      sortTokensAsc: 'Tokens low → high',
+      toolFilterLabel: 'Tool',
+      toolFilterAll: 'All tools',
+      hiddenSelected: '{count} more selected item(s) are outside the current view',
+      clearHiddenSelection: 'Clear hidden selection',
+      selectAllUnavailable: 'No selectable rows are visible',
+      toolNameMeta: 'tool {name}',
       protectedChip: 'protected',
+      lockedChip: 'locked',
+      lockedHint: 'Locked: excluded from cleaning, lightening, and deletion until unlocked',
+      pinnedRow: 'Locked — unlock before deleting',
+      pinThis: 'Lock (skipped by cleaning, lightening, and deletion)',
+      unpinThis: 'Unlock',
+      pinPlaceholder: 'Placeholder rows cannot be locked (restore the original first)',
+      pinnedBlocked: 'This message is locked; unlock it first.',
+      pinnedDone: 'Locked #{seq}.',
+      unpinnedDone: 'Unlocked #{seq}.',
+      cleanTitle: 'Cleanup workbench',
+      cleanSummary: 'Strategy: {strategy} · Budget {budget} · Locked {pinned}',
+      cleanStrategy: 'Strategy',
+      cleanStrategy_space: 'Space first',
+      cleanStrategy_balanced: 'Balanced',
+      cleanStrategy_cache: 'Cache first',
+      cleanStrategyNote_space: 'Space first: picks groups that free the most estimated tokens first.',
+      cleanStrategyNote_balanced: 'Balanced: weighs freed tokens against keeping earlier content in place.',
+      cleanStrategyNote_cache: 'Cache first: cleans groups at the tail first so the unchanged prefix stays long (position heuristic only; no real cache or billing estimate).',
+      cleanPolicy: 'Budget cleaning works on related groups and keeps user messages, the most recent three messages, and locked messages.',
+      cleanEstimateNote: 'Budgets and relief are heuristic estimates, not a real bill; preview and execution text is shown verbatim from the Host.',
+      cleanExecute: 'Run cleanup',
+      cleanExecuteHint: 'Runs the most recent previewed plan once (with plan verification)',
+      cleanNeedPreview: 'Preview first; changing the budget or strategy requires a new preview',
+      cleanPreviewResult: 'Preview result (Host text)',
+      cleanPreviewStale: 'The budget or strategy changed — preview again before running; this preview cannot be executed.',
+      cleanPreviewConsumed: 'This preview was already used for one execution attempt; preview again to run another cleanup.',
+      cleanNoPlan: 'This preview returned no executable plan id (for example, there is nothing eligible to clean), so it is view-only; adjust the budget or strategy and preview again.',
+      cleanPreviewNoText: 'The Host returned no preview text; please retry.',
+      recommendTitle: 'Rule suggestions',
+      recommendLoad: 'Get suggestions (read-only)',
+      recommendRefresh: 'Refresh suggestions',
+      recommendEmpty: 'The Host returned no suggestion text.',
+      lighten: 'Lighten this tool result',
+      lightenModeLabel: 'Lightening mode',
+      lightenMode_metadata: 'metadata · metadata only (default, most conservative)',
+      lightenMode_head: 'head · keep up to the first 320 characters',
+      lightenMode_edges: 'edges · keep up to 160 characters at each end',
+      lightenHint: 'Replaces only the tool-result text in the model context; the raw log is kept and this can be undone/restored.',
+      lightenConfirm: 'Lighten',
+      lightenAlready: 'Already lightened or auto-pruned',
+      lightenOnlyTool: 'Only tool results can be lightened',
+      lightenErrorResult: 'Error results cannot be lightened',
+      lightenNotPlain: 'Tool results with non-text blocks cannot be lightened',
+      lightenQueued: 'Lightening #{seq} submitted.',
+      lightenedWithMode: 'lightened · {mode}',
+      autoPrunedChip: 'auto-pruned',
+      lightenedTitle: 'This tool result is now a placeholder; the original stays in the session log and can be restored/undone',
       recallChip: 'recall #{seq}',
       userTokens: 'User tokens (protected): {tokens}',
       tokenSuffix: '≈{tokens} tok',
@@ -930,7 +1052,7 @@ function pendingRecallCards(input) {
       batchLabel: 'batch {id}',
       cleanBudget: 'Budget',
       cleanInvalid: 'Enter a positive integer token budget.',
-      cleanPreview: 'Preview',
+      cleanPreview: 'Preview (read-only)',
       cleanPreviewDone: 'Budget clean preview finished; nothing was deleted (target ≈{tokens} tokens).',
       recallTitle: 'Removed {count} message(s)',
       recallGroups: '· {count} spots',
@@ -938,6 +1060,7 @@ function pendingRecallCards(input) {
       recallExpand: 'Show details',
       recallCollapse: 'Hide details',
       recallPending: 'Queued · {count} · applies on the next turn',
+      recallPendingLighten: 'Lighten queued · {count} · applies on the next turn',
       recallQueued: 'Queued · applies on the next turn',
       recallRestore: '↩ Restore',
       recallUnrestorable: 'Not restorable',
@@ -949,6 +1072,7 @@ function pendingRecallCards(input) {
       pendingOpClean: 'Clean by tokens',
       pendingOpRestore: 'Restore',
       pendingOpDeleteTurn: 'Delete turn',
+      pendingOpLighten: 'Lighten',
     }
 
     const CSS = `
@@ -965,7 +1089,7 @@ function pendingRecallCards(input) {
 .dshmm-close{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;flex:none}
 .dshmm-close:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);color:var(--dsw-alias-label-primary)}
 .dshmm-close:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
-.dshmm-banner{margin:10px 20px 0;padding:8px 10px;border-radius:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);background:color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);flex:none;overflow-wrap:anywhere}
+.dshmm-banner{margin:10px 20px 0;padding:8px 10px;border-radius:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);background:color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);flex:none;overflow-wrap:anywhere;white-space:pre-wrap}
 .dshmm-banner[data-kind="success"]{color:var(--dsw-alias-state-success-primary);background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent)}
 .dshmm-banner[data-kind="error"]{color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent)}
 .dshmm-list{flex:auto;min-height:120px;overflow-y:auto;padding:4px 0;background:var(--dsw-alias-bg-overlay)}
@@ -1031,6 +1155,32 @@ function pendingRecallCards(input) {
 .dshmm-select{appearance:none;border:0.5px solid var(--dsw-alias-border-l2);border-radius:6px;padding:4px 8px;font:inherit;font-size:11px;line-height:16px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);cursor:pointer}
 .dshmm-select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
 .dshmm-filterCount{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.dshmm-search{appearance:none;border:0.5px solid var(--dsw-alias-border-l2);border-radius:6px;padding:4px 8px;font:inherit;font-size:11px;line-height:16px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);min-width:120px;flex:1 1 130px;max-width:220px}
+.dshmm-search:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dshmm-search::placeholder{color:var(--dsw-alias-label-secondary)}
+.dshmm-hiddenHint{display:flex;align-items:center;gap:10px;margin:8px 20px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;flex:none}
+.dshmm-hiddenHint .dshmm-small{margin-left:auto;flex:none}
+.dshmm-workbench{display:flex;flex-direction:column;gap:8px;margin:8px 20px 0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);flex:none}
+.dshmm-workbenchToggle{display:flex;align-items:center;gap:6px;appearance:none;border:0;background:transparent;padding:0;margin:0;font:inherit;color:inherit;cursor:pointer;text-align:left;flex-wrap:wrap}
+.dshmm-workbenchToggle:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dshmm-workbenchMeta{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.dshmm-workbenchRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dshmm-workbenchActions{display:flex;align-items:center;gap:6px;margin-left:auto;flex-wrap:wrap}
+.dshmm-note{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}
+.dshmm-warn{color:var(--dsw-alias-state-warn-primary)}
+.dshmm-subhead{font-size:11px;line-height:16px;font-weight:600;color:var(--dsw-alias-label-secondary)}
+.dshmm-pre{margin:0;padding:6px 8px;border-radius:6px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:132px;overflow-y:auto;user-select:text}
+.dshmm-chipLock{color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent)}
+.dshmm-chipLight{color:var(--dsw-alias-brand-primary);background:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent)}
+.dshmm-iconbtnNeutral:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);color:var(--dsw-alias-label-primary)}
+.dshmm-iconbtn:disabled{opacity:.45;cursor:default}
+.dshmm-iconbtn:hover:disabled{background:transparent;color:var(--dsw-alias-label-secondary)}
+.dshmm-iconbtn[data-active="true"],.dshmm-iconbtn[data-active="true"]:hover{color:var(--dsw-alias-brand-primary);background:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent)}
+.dshmm-rowOpen{flex-wrap:wrap}
+.dshmm-lightenBox{flex:0 0 100%;display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:2px;padding:6px 8px;border-radius:6px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent)}
+.dshmm-lightenLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}
+.dshmm-lightenHint{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);flex:1 1 180px;min-width:0}
+.dshmm-lightenActions{display:flex;align-items:center;gap:6px;margin-left:auto}
 @media (max-width:520px){.dshmm-backdrop{padding:10px}.dshmm-panel{max-height:90vh}.dshmm-footHint{display:none}.dshmm-reason{display:none}}
 `
 
@@ -1055,6 +1205,9 @@ function pendingRecallCards(input) {
     const IconList = () => icon(['M4 6h11', 'M4 12h9', 'M4 18h7', 'M17 15.5l4 4', 'M21 15.5l-4 4'])
     const IconClose = () => icon(['M6 6l12 12', 'M18 6L6 18'])
     const IconTrash = () => icon(['M4 7h16', 'M9 7V5h6v2', 'M6 7l1 13h10l1-13', 'M10 11v5', 'M14 11v5'])
+    const IconLock = () => icon(['M7 11V8a5 5 0 0 1 10 0v3', 'M5 11h14v9H5z', 'M12 15v2'])
+    const IconUnlock = () => icon(['M7 11V8a5 5 0 0 1 9.4-2.4', 'M5 11h14v9H5z', 'M12 15v2'])
+    const IconBolt = () => icon(['M13 3L5 14h6l-1 7 8-11h-6z'])
 
     function createManager(sessions, remote) {
       let snapshot = { open: false, sessionId: undefined }
@@ -1240,11 +1393,37 @@ function pendingRecallCards(input) {
       const seqs = []
       const bySeq = new Map()
       const groups = []
+      // Tool names live on `tool/call` events (not surface nodes) and a
+      // lightened / auto-pruned tool result is linked to its original by a
+      // `plugin:context-manager/auto` record. Both are read-only decorations
+      // for the dialog: selection, deletion and the Host planner never use them.
+      const toolNames = new Map()
+      const autoByPlaceholder = new Map()
       for (const entry of entries) {
         if (entry === null || typeof entry !== 'object' || entry.type === 'transient') continue
         const event = entry.event
         if (event === null || typeof event !== 'object' || typeof event.seq !== 'number') continue
         bySeq.set(event.seq, event)
+        if (event.type === 'tool/call') {
+          const callId = event.data?.callId
+          const name = event.data?.name
+          if (typeof callId === 'string' && callId.length > 0 && typeof name === 'string' && name.length > 0) {
+            toolNames.set(callId, name)
+          }
+          continue
+        }
+        if (event.type === 'plugin:context-manager/auto') {
+          const data = event.data
+          if (data !== null && typeof data === 'object'
+            && Number.isSafeInteger(data.placeholderSeq) && Number.isSafeInteger(data.originalSeq)) {
+            autoByPlaceholder.set(data.placeholderSeq, {
+              originalSeq: data.originalSeq,
+              mode: typeof data.mode === 'string' && data.mode.length > 0 ? data.mode : undefined,
+              freedTokens: Number.isSafeInteger(data.freedTokens) ? data.freedTokens : undefined,
+            })
+          }
+          continue
+        }
         if (!SURFACE_TYPES.has(event.type)) continue
         const op = event.surfaceOp
         if (op === undefined) continue
@@ -1299,6 +1478,23 @@ function pendingRecallCards(input) {
             }
           }
         }
+        // `plainText` mirrors the Host's lighten gate: the payload is text and
+        // nothing else (no image/file block). A raw string content is text too.
+        const plainText = typeof message.content === 'string'
+          ? message.content.length > 0
+          : content.length > 0 && content.every((block) => block !== null && typeof block === 'object'
+            && block.type === 'text' && typeof block.text === 'string')
+        const firstText = typeof message.content === 'string'
+          ? message.content
+          : (content[0]?.type === 'text' && typeof content[0].text === 'string' ? content[0].text : '')
+        const autoRecord = autoByPlaceholder.get(event.seq)
+        const placeholder = autoRecord !== undefined || firstText.startsWith(AUTO_PLACEHOLDER_PREFIX)
+          ? {
+            mode: autoRecord?.mode,
+            originalSeq: autoRecord?.originalSeq,
+            freedTokens: autoRecord?.freedTokens,
+          }
+          : undefined
         items.push({
           seq: event.seq,
           time: event.time,
@@ -1311,6 +1507,14 @@ function pendingRecallCards(input) {
           blocks: content.length,
           callIds: toolCallIdsOf(event),
           toolCallId: event.type === 'tool/result' && typeof message.toolCallId === 'string' ? message.toolCallId : undefined,
+          toolName: event.type === 'tool/result'
+            ? (typeof message.toolName === 'string' && message.toolName.length > 0
+              ? message.toolName
+              : (typeof message.toolCallId === 'string' ? toolNames.get(message.toolCallId) : undefined))
+            : undefined,
+          plainText,
+          isError: message.isError === true || event.data?.error !== undefined,
+          placeholder,
           tokens: content.length === 0 ? 0 : estimateTokens(message, event.type === 'system/message'),
         })
       }
@@ -1369,6 +1573,87 @@ function pendingRecallCards(input) {
         })
       }
       return { items, deleted }
+    }
+
+    /** Prefix of the Host's auto-prune / lighten placeholder text (core.js owns the wording). */
+    const AUTO_PLACEHOLDER_PREFIX = '[ctxmgr auto-pruned'
+
+    /** Parse a positive integer budget from the text input; undefined when invalid. */
+    function parseBudgetInput(value) {
+      const raw = typeof value === 'string' ? value.trim() : String(value ?? '').trim()
+      if (!/^\d+$/.test(raw)) return undefined
+      const budget = Number(raw)
+      return Number.isSafeInteger(budget) && budget > 0 ? budget : undefined
+    }
+
+    /** Largest durable event seq in a session window, or -1 when there is none. */
+    function maxEventSeq(entries) {
+      let max = -1
+      if (!Array.isArray(entries)) return max
+      for (const entry of entries) {
+        if (entry === null || typeof entry !== 'object' || entry.type === 'transient') continue
+        const seq = entry.event?.seq
+        if (Number.isSafeInteger(seq) && seq > max) max = seq
+      }
+      return max
+    }
+
+    /**
+     * Fold pin state from the pin records carried by a session window.
+     *
+     * The newest well-formed record per seq wins. `seed` / `afterSeq` let the
+     * dialog start from a `/ctxmgr pins` readback (a paging aid) and then apply
+     * only records that are newer than the readback baseline, so a slow
+     * response can never overwrite a pin or unpin the user just made.
+     * @param entries - session window entries.
+     * @param options - optional `{ seed: number[], afterSeq: number }`.
+     * @returns the effective set of pinned seqs.
+     */
+    function foldPinnedSeqs(entries, options) {
+      const pinned = new Set(
+        Array.isArray(options?.seed)
+          ? options.seed.filter((seq) => Number.isSafeInteger(seq) && seq >= 0)
+          : [],
+      )
+      const afterSeq = Number.isSafeInteger(options?.afterSeq) ? options.afterSeq : -1
+      if (!Array.isArray(entries)) return pinned
+      for (const entry of entries) {
+        if (entry === null || typeof entry !== 'object' || entry.type === 'transient') continue
+        const event = entry.event
+        if (event === null || typeof event !== 'object' || !Number.isSafeInteger(event.seq)) continue
+        if (event.seq <= afterSeq) continue
+        if (event.type !== 'plugin:context-manager/pin') continue
+        const data = event.data
+        if (data === null || typeof data !== 'object' || typeof data.pinned !== 'boolean' || !Array.isArray(data.seqs)) continue
+        for (const seq of data.seqs) {
+          if (!Number.isSafeInteger(seq) || seq < 0) continue
+          if (data.pinned) pinned.add(seq)
+          else pinned.delete(seq)
+        }
+      }
+      return pinned
+    }
+
+    /** Parse the `pins:<comma ints>` machine line of `/ctxmgr pins`; undefined when absent. */
+    function parsePinsLine(text) {
+      if (typeof text !== 'string') return undefined
+      const match = /^pins:((?:\d+(?:,\d+)*)?)[ \t\r]*$/m.exec(text)
+      if (match === null) return undefined
+      if (match[1].length === 0) return []
+      const seqs = []
+      for (const part of match[1].split(',')) {
+        const seq = Number(part)
+        if (!Number.isSafeInteger(seq) || seq < 0) return undefined
+        seqs.push(seq)
+      }
+      return seqs
+    }
+
+    /** Parse the `plan:<32 hex>` machine line a clean preview appends; undefined when absent. */
+    function parsePlanId(text) {
+      if (typeof text !== 'string') return undefined
+      const match = /^plan:([a-f0-9]{32})[ \t\r]*$/m.exec(text)
+      return match === null ? undefined : match[1]
     }
 
     function formatTime(time, locale) {
@@ -1523,7 +1808,7 @@ function pendingRecallCards(input) {
               ? 'unrestorableGroup'
               : undefined
       const title = phase === 'pending'
-        ? translate('recallPending', { count: card.count })
+        ? translate(card.op === 'lighten' ? 'recallPendingLighten' : 'recallPending', { count: card.count })
         : translate('recallTitle', { count: totalCount })
       const groups = phase === 'deleted' && groupCount > 1
         ? translate('recallGroups', { count: groupCount })
@@ -1683,9 +1968,58 @@ function pendingRecallCards(input) {
       // The per-message list is secondary to the turns view; start collapsed.
       const [currentCollapsed, setCurrentCollapsed] = useState(true)
       const [cleanBudget, setCleanBudget] = useState('20000')
+      const [cleanStrategy, setCleanStrategy] = useState('space')
+      const [cleanPreview, setCleanPreview] = useState(undefined)
+      const [workbenchOpen, setWorkbenchOpen] = useState(true)
+      const [recommendText, setRecommendText] = useState(undefined)
       const [roleFilter, setRoleFilter] = useState('all')
+      const [toolFilter, setToolFilter] = useState('all')
+      const [query, setQuery] = useState('')
+      const [sortMode, setSortMode] = useState('conversation')
+      const [lightenTarget, setLightenTarget] = useState(undefined)
+      const [pinsBaseline, setPinsBaseline] = useState(undefined)
       const [autoBrief, setAutoBrief] = useState(undefined)
       const [autoBusy, setAutoBusy] = useState(false)
+      const entriesRef = useRef(window.entries)
+      entriesRef.current = window.entries
+      // `hasMore: true` means older events are still unloaded (paged window).
+      // A complete window carries every pin record, so events alone are the
+      // truth there; the `/ctxmgr pins` readback is only a paging aid.
+      const windowHasMore = window.hasMore === true
+      const hasMoreRef = useRef(windowHasMore)
+      hasMoreRef.current = windowHasMore
+
+      // Pin state is owned by the Host's pin records. The dialog folds them
+      // from the loaded window; `/ctxmgr pins` is only a paging aid, and its
+      // baseline never overrides records newer than the readback.
+      const pinnedSeqs = useMemo(
+        () => foldPinnedSeqs(window.entries, !windowHasMore || pinsBaseline === undefined
+          ? undefined
+          : { seed: pinsBaseline.seqs, afterSeq: pinsBaseline.baselineSeq }),
+        [window, pinsBaseline, windowHasMore],
+      )
+      const loadPins = useCallback(async () => {
+        if (!hasMoreRef.current) return
+        const baselineSeq = maxEventSeq(entriesRef.current)
+        try {
+          const execution = await manager.executeCommand(sessionId, '/ctxmgr pins')
+          const result = execution?.result !== undefined ? execution.result : execution
+          if (result === undefined || result === null || result.kind !== 'success' || typeof result.text !== 'string') return
+          const seqs = parsePinsLine(result.text)
+          if (seqs === undefined) return
+          setPinsBaseline((previous) => (
+            previous !== undefined && previous.baselineSeq > baselineSeq
+              ? previous
+              : { seqs, baselineSeq }
+          ))
+        } catch (_error) {
+          // Quiet by design: the window's own pin records stay the fallback.
+        }
+      }, [manager, sessionId])
+
+      useEffect(() => {
+        if (windowHasMore) loadPins()
+      }, [loadPins, windowHasMore])
 
       const refreshAutoBrief = useCallback(async () => {
         try {
@@ -1739,16 +2073,75 @@ function pendingRecallCards(input) {
       }, [manager, busy])
 
       const totalTokens = items.reduce((sum, item) => sum + (item.tokens ?? 0), 0)
-      // Filtering is a view concern only: selection, token totals and the Host
-      // planner still see the complete list.
-      const visibleItems = roleFilter === 'all' ? items : items.filter((item) => item.role === roleFilter)
-      const currentSelectedSeqs = items.filter((item) => selectedItems.has(item.seq)).map((item) => item.seq)
+      const toolNames = useMemo(() => {
+        const names = new Set()
+        for (const item of items) {
+          if (item.role === 'tool' && typeof item.toolName === 'string' && item.toolName.length > 0) names.add(item.toolName)
+        }
+        return [...names].sort((a, b) => a.localeCompare(b))
+      }, [items])
+      const effectiveToolFilter = toolFilter !== 'all' && toolNames.includes(toolFilter) ? toolFilter : 'all'
+      const normalizedQuery = query.trim().toLowerCase()
+      const filterActive = roleFilter !== 'all' || effectiveToolFilter !== 'all' || normalizedQuery.length > 0
+      // Filtering and sorting are view concerns only: selection, token totals
+      // and the Host planner still see the complete list.
+      const filteredItems = useMemo(() => {
+        const result = []
+        for (const item of items) {
+          if (roleFilter !== 'all' && item.role !== roleFilter) continue
+          if (effectiveToolFilter !== 'all' && item.toolName !== effectiveToolFilter) continue
+          if (normalizedQuery.length > 0) {
+            const haystack = `#${item.seq} ${item.seq} ${item.preview ?? ''} ${item.toolName ?? ''} ${item.toolCallId ?? ''}`.toLowerCase()
+            if (!haystack.includes(normalizedQuery)) continue
+          }
+          result.push(item)
+        }
+        return result
+      }, [items, roleFilter, effectiveToolFilter, normalizedQuery])
+      const sortedFiltered = useMemo(() => {
+        if (sortMode === 'conversation') return filteredItems
+        const direction = sortMode === 'tokens-desc' ? -1 : 1
+        return filteredItems
+          .map((item, index) => ({ item, index }))
+          .sort((a, b) => {
+            const delta = ((a.item.tokens ?? 0) - (b.item.tokens ?? 0)) * direction
+            return delta !== 0 ? delta : a.index - b.index
+          })
+          .map((entry) => entry.item)
+      }, [filteredItems, sortMode])
+      // Only expanded, currently visible rows count as "visible": select-all
+      // never reaches a row hidden by the role/tool filter, the search box or
+      // a collapsed section, and locked rows cannot be selected at all.
+      const visibleItems = currentCollapsed ? [] : sortedFiltered
+      const selectableVisible = visibleItems.filter((item) => !pinnedSeqs.has(item.seq))
+      const visibleSeqSet = new Set(selectableVisible.map((item) => item.seq))
+      const currentSelectedSeqs = items
+        .filter((item) => selectedItems.has(item.seq) && !pinnedSeqs.has(item.seq))
+        .map((item) => item.seq)
+      const visibleSelectedSeqs = currentSelectedSeqs.filter((seq) => visibleSeqSet.has(seq))
+      const hiddenSelectedSeqs = currentSelectedSeqs.filter((seq) => !visibleSeqSet.has(seq))
+      const allCurrentSelected = selectableVisible.length > 0 && visibleSelectedSeqs.length === selectableVisible.length
+      const someCurrentSelected = visibleSelectedSeqs.length > 0 && !allCurrentSelected
       const restorableDeleted = deleted.filter((group) => group.restorable)
       const deletedSelectedSeqs = restorableDeleted
         .filter((group) => selectedDeleted.has(group.tombstoneSeq))
         .map((group) => group.tombstoneSeq)
-      const allCurrentSelected = items.length > 0 && currentSelectedSeqs.length === items.length
       const allDeletedSelected = restorableDeleted.length > 0 && deletedSelectedSeqs.length === restorableDeleted.length
+      const someDeletedSelected = deletedSelectedSeqs.length > 0 && !allDeletedSelected
+      const pinnedCount = items.filter((item) => pinnedSeqs.has(item.seq)).length
+      const cleanBudgetValue = parseBudgetInput(cleanBudget)
+      const previewIsCurrent = cleanPreview !== undefined && cleanBudgetValue !== undefined
+        && cleanPreview.budget === cleanBudgetValue && cleanPreview.strategy === cleanStrategy
+      const previewUsable = previewIsCurrent && typeof cleanPreview.planId === 'string'
+      const previewNote = cleanPreview === undefined
+        ? undefined
+        : !previewIsCurrent
+          ? t('cleanPreviewStale')
+          : cleanPreview.problem === 'missing-plan'
+            ? t('cleanNoPlan')
+            : cleanPreview.problem === 'consumed'
+              ? t('cleanPreviewConsumed')
+              : undefined
 
       // Conversation turns, oldest first; the newest turn with content is the
       // one still in progress, so deleting it is applied on the next turn.
@@ -1767,6 +2160,21 @@ function pendingRecallCards(input) {
         .filter((group) => selectedTurnSet.has(group.turn))
         .map((group) => group.turn)
       const allTurnsSelected = turnGroups.length > 0 && selectedTurns.length === turnGroups.length
+      const someTurnsSelected = selectedTurns.length > 0 && !allTurnsSelected
+
+      // A preview is tied to the surface and pin state it was computed from.
+      // Once either changes the preview is dropped, so the execute button can
+      // never submit a plan that was made for another state. (The Host still
+      // verifies the plan id; this is the visible half of the same guard.)
+      const surfaceSignature = items.map((item) => `${item.seq}:${item.tokens ?? 0}`).join(',')
+      const pinnedSignature = [...pinnedSeqs].sort((a, b) => a - b).join(',')
+      const cleanSignature = `${surfaceSignature}|${pinnedSignature}`
+      const previewSignatureRef = useRef(cleanSignature)
+      useEffect(() => {
+        if (previewSignatureRef.current === cleanSignature) return
+        previewSignatureRef.current = cleanSignature
+        setCleanPreview(undefined)
+      }, [cleanSignature])
 
       const toggleCurrent = (seq, checked) => {
         setSelectedItems((current) => {
@@ -1796,10 +2204,53 @@ function pendingRecallCards(input) {
         })
       }
       const toggleAllCurrent = () => {
-        setSelectedItems(allCurrentSelected ? new Set() : new Set(items.map((item) => item.seq)))
+        const seqs = selectableVisible.map((item) => item.seq)
+        if (seqs.length === 0) return
+        setSelectedItems((current) => {
+          const next = new Set(current)
+          // Select-all / clear only touches the rows that are visible and
+          // selectable right now; a selection hidden by a filter, search or a
+          // collapsed section survives until the user clears it explicitly.
+          if (allCurrentSelected) for (const seq of seqs) next.delete(seq)
+          else for (const seq of seqs) next.add(seq)
+          return next
+        })
       }
       const toggleAllDeleted = () => {
         setSelectedDeleted(allDeletedSelected ? new Set() : new Set(restorableDeleted.map((group) => group.tombstoneSeq)))
+      }
+      const clearHiddenSelection = () => {
+        if (hiddenSelectedSeqs.length === 0) return
+        const hidden = new Set(hiddenSelectedSeqs)
+        setSelectedItems((current) => {
+          const next = new Set(current)
+          for (const seq of hidden) next.delete(seq)
+          return next
+        })
+      }
+
+      const executeLine = async (line) => {
+        const execution = await manager.executeCommand(sessionId, line)
+        return execution?.result !== undefined ? execution.result : execution
+      }
+      const resultText = (result) => (
+        result !== undefined && result !== null && result.kind === 'success'
+          && typeof result.text === 'string' && result.text.length > 0
+          ? result.text
+          : undefined
+      )
+      const isSuccess = (result) => result !== undefined && result !== null && result.kind === 'success'
+      /**
+       * Fail closed when the Host did not confirm a command. A lost or
+       * malformed response (undefined, an unknown kind, a missing body) must
+       * never be reported as a completed mutation; only `kind: 'success'`
+       * unlocks the success path.
+       */
+      const failureText = (result) => {
+        if (result !== undefined && result !== null && result.kind === 'error') {
+          return typeof result.text === 'string' && result.text.length > 0 ? result.text : t('failed')
+        }
+        return t('noResponse')
       }
 
       const run = async (kind, seqs) => {
@@ -1808,10 +2259,9 @@ function pendingRecallCards(input) {
         setStatus(undefined)
         setPending(undefined)
         try {
-          const execution = await manager.executeCommand(sessionId, `/ctxmgr ${kind} ${seqs.join(',')}`)
-          const result = execution?.result !== undefined ? execution.result : execution
-          if (result !== undefined && result !== null && result.kind === 'error') {
-            setStatus({ kind: 'error', text: result.text || t('failed') })
+          const result = await executeLine(`/ctxmgr ${kind} ${seqs.join(',')}`)
+          if (!isSuccess(result)) {
+            setStatus({ kind: 'error', text: failureText(result) })
             return
           }
           const fallback = kind === 'restore'
@@ -1819,8 +2269,7 @@ function pendingRecallCards(input) {
             : kind === 'deleteturn'
               ? t('turnsDeleted', { count: seqs.length })
               : t('deleted', { count: seqs.length })
-          const text = result !== undefined && result !== null && result.kind === 'success' ? result.text : undefined
-          setStatus({ kind: 'success', text: text || fallback })
+          setStatus({ kind: 'success', text: resultText(result) ?? fallback })
           if (kind === 'delete') setSelectedItems(new Set())
           else if (kind === 'deleteturn') setSelectedTurnSet(new Set())
           else setSelectedDeleted(new Set())
@@ -1831,30 +2280,161 @@ function pendingRecallCards(input) {
         }
       }
 
-      const runClean = async (targetTokens, options) => {
-        if (busy || !Number.isSafeInteger(targetTokens) || targetTokens <= 0) return
-        const dryRun = options?.dryRun === true
+      /** Preview only: a dry run never deletes, so selection survives. */
+      const runCleanPreview = async () => {
+        if (busy) return
+        const budget = parseBudgetInput(cleanBudget)
+        if (budget === undefined) {
+          setStatus({ kind: 'error', text: t('cleanInvalid') })
+          return
+        }
         setBusy(true)
         setStatus(undefined)
         setPending(undefined)
         try {
-          const execution = await manager.executeCommand(
-            sessionId,
-            `/ctxmgr clean ${targetTokens}${dryRun ? ' --dry-run' : ''}`,
-          )
-          const result = execution?.result !== undefined ? execution.result : execution
-          if (result !== undefined && result !== null && result.kind === 'error') {
-            setStatus({ kind: 'error', text: result.text || t('failed') })
+          const result = await executeLine(`/ctxmgr clean ${budget} --strategy ${cleanStrategy} --dry-run`)
+          if (!isSuccess(result)) {
+            setCleanPreview(undefined)
+            setStatus({ kind: 'error', text: failureText(result) })
             return
           }
-          const text = result !== undefined && result !== null && result.kind === 'success' ? result.text : undefined
-          if (dryRun) {
-            // Preview deletes nothing, so the selection must survive.
-            setStatus({ kind: 'success', text: text || t('cleanPreviewDone', { tokens: targetTokens.toLocaleString('en-US') }) })
+          const text = resultText(result)
+          if (text === undefined) {
+            setCleanPreview(undefined)
+            setStatus({ kind: 'error', text: t('cleanPreviewNoText') })
             return
           }
-          setStatus({ kind: 'success', text: text || t('cleaned', { tokens: targetTokens.toLocaleString('en-US') }) })
+          // The plan id is the Host's mandatory guard for the execute step.
+          // Without it the preview is shown for reading only and execution
+          // stays disabled: never fall back to an unguarded clean command.
+          const planId = parsePlanId(text)
+          setCleanPreview({
+            text,
+            budget,
+            strategy: cleanStrategy,
+            planId,
+            problem: planId === undefined ? 'missing-plan' : undefined,
+          })
+          setStatus(undefined)
+        } catch (error) {
+          setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      /** Execute the last previewed plan, and only that plan. */
+      const runCleanExecute = async () => {
+        if (busy) return
+        const budget = parseBudgetInput(cleanBudget)
+        if (budget === undefined) {
+          setStatus({ kind: 'error', text: t('cleanInvalid') })
+          return
+        }
+        if (!previewUsable || cleanPreview === undefined || typeof cleanPreview.planId !== 'string') {
+          setStatus({ kind: 'error', text: t('cleanNeedPreview') })
+          return
+        }
+        const planId = cleanPreview.planId
+        setBusy(true)
+        setStatus(undefined)
+        setPending(undefined)
+        // One preview authorizes one execution attempt. Even a failed attempt
+        // (e.g. the Host says the plan is stale) needs a fresh preview.
+        setCleanPreview((current) => (
+          current === undefined ? current : { ...current, planId: undefined, problem: 'consumed' }
+        ))
+        try {
+          const result = await executeLine(`/ctxmgr clean ${budget} --strategy ${cleanStrategy} --expect ${planId}`)
+          if (!isSuccess(result)) {
+            setStatus({ kind: 'error', text: failureText(result) })
+            return
+          }
+          const text = resultText(result) ?? t('cleaned', { tokens: budget.toLocaleString('en-US') })
+          setCleanPreview(undefined)
+          setStatus({ kind: 'success', text })
           setSelectedItems(new Set())
+        } catch (error) {
+          setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const togglePin = async (item) => {
+        if (busy) return
+        const nextPinned = !pinnedSeqs.has(item.seq)
+        // The Host refuses pinning placeholder rows; mirror that gate here.
+        if (nextPinned && item.placeholder !== undefined) return
+        setBusy(true)
+        setStatus(undefined)
+        setPending(undefined)
+        try {
+          const result = await executeLine(`/ctxmgr ${nextPinned ? 'pin' : 'unpin'} ${item.seq}`)
+          if (!isSuccess(result)) {
+            setStatus({ kind: 'error', text: failureText(result) })
+            return
+          }
+          const fallback = nextPinned
+            ? t('pinnedDone', { seq: item.seq })
+            : t('unpinnedDone', { seq: item.seq })
+          setStatus({ kind: 'success', text: resultText(result) ?? fallback })
+          if (nextPinned) {
+            // Locked rows cannot be selected: drop any checkbox selection the
+            // row carried, and close its lighten editor if it was open.
+            setSelectedItems((current) => {
+              if (!current.has(item.seq)) return current
+              const next = new Set(current)
+              next.delete(item.seq)
+              return next
+            })
+            if (lightenTarget !== undefined && lightenTarget.seq === item.seq) setLightenTarget(undefined)
+          }
+          loadPins()
+        } catch (error) {
+          setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const runLighten = async (seq, mode) => {
+        if (busy) return
+        setBusy(true)
+        setStatus(undefined)
+        setPending(undefined)
+        try {
+          const result = await executeLine(`/ctxmgr lighten ${seq} ${mode}`)
+          if (!isSuccess(result)) {
+            setStatus({ kind: 'error', text: failureText(result) })
+            return
+          }
+          setStatus({ kind: 'success', text: resultText(result) ?? t('lightenQueued', { seq }) })
+          setLightenTarget(undefined)
+        } catch (error) {
+          setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const runRecommend = async () => {
+        if (busy) return
+        setBusy(true)
+        setStatus(undefined)
+        setPending(undefined)
+        try {
+          const result = await executeLine('/ctxmgr recommend')
+          if (!isSuccess(result)) {
+            setStatus({ kind: 'error', text: failureText(result) })
+            return
+          }
+          const text = resultText(result)
+          if (text === undefined) {
+            setStatus({ kind: 'error', text: t('recommendEmpty') })
+            return
+          }
+          setRecommendText(text)
         } catch (error) {
           setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
         } finally {
@@ -1868,14 +2448,12 @@ function pendingRecallCards(input) {
         setStatus(undefined)
         setPending(undefined)
         try {
-          const execution = await manager.executeCommand(sessionId, '/ctxmgr undo-batch')
-          const result = execution?.result !== undefined ? execution.result : execution
-          if (result !== undefined && result !== null && result.kind === 'error') {
-            setStatus({ kind: 'error', text: result.text || t('failed') })
+          const result = await executeLine('/ctxmgr undo-batch')
+          if (!isSuccess(result)) {
+            setStatus({ kind: 'error', text: failureText(result) })
             return
           }
-          const text = result !== undefined && result !== null && result.kind === 'success' ? result.text : undefined
-          setStatus({ kind: 'success', text: text || t('undoDone') })
+          setStatus({ kind: 'success', text: resultText(result) ?? t('undoDone') })
           setSelectedDeleted(new Set())
         } catch (error) {
           setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
@@ -1889,65 +2467,194 @@ function pendingRecallCards(input) {
         run(pending.kind === 'turns' ? 'deleteturn' : 'delete', pending.seqs)
       }
 
-      const renderCurrent = (item) => h(
-        'div',
-        { className: 'dshmm-row', key: item.seq, 'data-role': item.role },
-        h(
-          'label',
-          { className: 'dshmm-checkWrap' },
-          h('input', {
-            type: 'checkbox',
-            className: 'dshmm-check',
-            checked: selectedItems.has(item.seq),
-            disabled: busy,
-            'aria-label': `Select #${item.seq}`,
-            onChange: (event) => toggleCurrent(item.seq, event.target.checked),
-          }),
-        ),
-        h('span', { className: 'dshmm-role' }, t(item.role)),
-        item.role === 'user'
-          ? h('span', { className: 'dshmm-chip dshmm-chipProtect', title: t('protectedUser') }, t('protectedChip'))
-          : null,
-        h(
+      const renderCurrent = (item) => {
+        const pinned = pinnedSeqs.has(item.seq)
+        const placeholder = item.placeholder
+        const pinBlocked = placeholder !== undefined && !pinned
+        const lightenOpen = lightenTarget !== undefined && lightenTarget.seq === item.seq
+        // Eligibility mirrors the Host's lighten gate. The UI only disables
+        // an entry it can already tell is refused; the Host stays the judge
+        // for anything else and its refusal text is shown verbatim.
+        const lightenReason = pinned
+          ? t('pinnedBlocked')
+          : item.role !== 'tool'
+            ? t('lightenOnlyTool')
+            : placeholder !== undefined
+              ? t('lightenAlready')
+              : item.isError
+                ? t('lightenErrorResult')
+                : item.plainText !== true
+                  ? t('lightenNotPlain')
+                  : undefined
+        const canLighten = lightenReason === undefined
+        return h(
           'div',
-          { className: 'dshmm-main' },
+          {
+            className: `dshmm-row${lightenOpen ? ' dshmm-rowOpen' : ''}`,
+            key: item.seq,
+            'data-role': item.role,
+            'data-pinned': pinned ? 'true' : undefined,
+          },
+          h(
+            'label',
+            { className: 'dshmm-checkWrap' },
+            h('input', {
+              type: 'checkbox',
+              className: 'dshmm-check',
+              checked: !pinned && selectedItems.has(item.seq),
+              disabled: busy || pinned,
+              title: pinned ? t('pinnedRow') : undefined,
+              'aria-label': `Select #${item.seq}`,
+              onChange: (event) => toggleCurrent(item.seq, event.target.checked),
+            }),
+          ),
+          h('span', { className: 'dshmm-role' }, t(item.role)),
+          item.role === 'user'
+            ? h('span', { className: 'dshmm-chip dshmm-chipProtect', title: t('protectedUser') }, t('protectedChip'))
+            : null,
+          pinned
+            ? h('span', { className: 'dshmm-chip dshmm-chipLock', title: t('lockedHint') }, t('lockedChip'))
+            : null,
+          placeholder !== undefined
+            ? h(
+              'span',
+              { className: 'dshmm-chip dshmm-chipLight', title: t('lightenedTitle') },
+              placeholder.mode !== undefined
+                ? t('lightenedWithMode', { mode: placeholder.mode })
+                : t('autoPrunedChip'),
+            )
+            : null,
           h(
             'div',
-            { className: 'dshmm-preview', title: item.preview || undefined },
-            item.preview || t('emptyMessage'),
+            { className: 'dshmm-main' },
+            h(
+              'div',
+              { className: 'dshmm-preview', title: item.preview || undefined },
+              item.preview || t('emptyMessage'),
+            ),
+            h(
+              'div',
+              { className: 'dshmm-meta' },
+              `#${item.seq}`,
+              ' · ',
+              formatTime(item.time, locale),
+              item.turn > 0 ? ` · T${item.turn}S${item.step}` : '',
+              item.role === 'tool' && typeof item.toolName === 'string' && item.toolName.length > 0
+                ? ` · ${t('toolNameMeta', { name: item.toolName })}`
+                : '',
+              item.tokens !== undefined && Number.isFinite(item.tokens)
+                ? ` · ${t('tokenSuffix', { tokens: Math.round(item.tokens).toLocaleString('en-US') })}`
+                : '',
+            ),
           ),
           h(
             'div',
-            { className: 'dshmm-meta' },
-            `#${item.seq}`,
-            ' · ',
-            formatTime(item.time, locale),
-            item.turn > 0 ? ` · T${item.turn}S${item.step}` : '',
-            item.tokens !== undefined && Number.isFinite(item.tokens)
-              ? ` · ${t('tokenSuffix', { tokens: Math.round(item.tokens).toLocaleString('en-US') })}`
-              : '',
-          ),
-        ),
-        h(
-          'div',
-          { className: 'dshmm-actions' },
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dshmm-iconbtn',
-              title: t('delete'),
-              'aria-label': t('delete'),
-              disabled: busy,
-              onClick: () => {
-                setPending({ kind: 'msgs', seqs: [item.seq], total: expansionFor(items, [item.seq]).size })
-                setStatus(undefined)
+            { className: 'dshmm-actions' },
+            item.role === 'tool' && placeholder === undefined
+              ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshmm-iconbtn dshmm-iconbtnNeutral',
+                  title: lightenReason === undefined ? t('lighten') : lightenReason,
+                  'aria-label': t('lighten'),
+                  'aria-expanded': lightenOpen ? 'true' : 'false',
+                  'data-active': lightenOpen ? 'true' : undefined,
+                  'data-action': 'lighten',
+                  disabled: busy || !canLighten || lightenOpen,
+                  onClick: () => {
+                    if (busy || !canLighten || lightenOpen) return
+                    setLightenTarget({ seq: item.seq, mode: 'metadata' })
+                    setStatus(undefined)
+                  },
+                },
+                h(IconBolt),
+              )
+              : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dshmm-iconbtn dshmm-iconbtnNeutral',
+                title: pinned ? t('unpinThis') : pinBlocked ? t('pinPlaceholder') : t('pinThis'),
+                'aria-label': pinned ? t('unpinThis') : pinBlocked ? t('pinPlaceholder') : t('pinThis'),
+                'aria-pressed': pinned ? 'true' : 'false',
+                'data-active': pinned ? 'true' : undefined,
+                'data-action': 'pin',
+                disabled: busy || pinBlocked,
+                onClick: () => togglePin(item),
               },
-            },
-            h(IconTrash),
+              pinned ? h(IconLock) : h(IconUnlock),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dshmm-iconbtn',
+                title: pinned ? t('pinnedBlocked') : t('delete'),
+                'aria-label': t('delete'),
+                'data-action': 'delete',
+                disabled: busy || pinned,
+                onClick: () => {
+                  setPending({ kind: 'msgs', seqs: [item.seq], total: expansionFor(items, [item.seq]).size })
+                  setStatus(undefined)
+                },
+              },
+              h(IconTrash),
+            ),
           ),
-        ),
-      )
+          lightenOpen
+            ? h(
+              'div',
+              { className: 'dshmm-lightenBox' },
+              h('span', { className: 'dshmm-lightenLabel' }, t('lightenModeLabel')),
+              h(
+                'select',
+                {
+                  className: 'dshmm-select',
+                  'data-field': 'lighten-mode',
+                  'aria-label': t('lightenModeLabel'),
+                  value: lightenTarget.mode,
+                  disabled: busy,
+                  onChange: (event) => setLightenTarget({ seq: item.seq, mode: event.target.value }),
+                },
+                ['metadata', 'head', 'edges'].map((mode) => h(
+                  'option',
+                  { key: mode, value: mode },
+                  t(`lightenMode_${mode}`),
+                )),
+              ),
+              h('span', { className: 'dshmm-lightenHint' }, t('lightenHint')),
+              h(
+                'div',
+                { className: 'dshmm-lightenActions' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dshmm-small',
+                    'data-action': 'lighten-cancel',
+                    disabled: busy,
+                    onClick: () => setLightenTarget(undefined),
+                  },
+                  t('cancel'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dshmm-small',
+                    'data-action': 'lighten-confirm',
+                    disabled: busy,
+                    onClick: () => runLighten(item.seq, lightenTarget.mode),
+                  },
+                  t('lightenConfirm'),
+                ),
+              ),
+            )
+            : null,
+        )
+      }
 
       const renderTurn = (group) => {
         const own = group.items.find((item) => item.role === 'user')
@@ -2079,6 +2786,7 @@ function pendingRecallCards(input) {
 
       const pendingOpLabel = (op) => {
         if (op === 'clean') return t('pendingOpClean')
+        if (op === 'lighten') return t('pendingOpLighten')
         if (op === 'restore') return t('restoreQueuedBadge')
         if (op === 'delete-turn') return t('pendingOpDeleteTurn')
         return t('pendingOpDelete')
@@ -2120,21 +2828,29 @@ function pendingRecallCards(input) {
         h('div', { className: 'dshmm-actions' }, h('span', { className: 'dshmm-reason' }, t('pendingRow'))),
       )
 
-      const sectionHeader = (title, count, allSelected, onToggleAll, actions, selectable, collapse) => h(
+      // `selection` is undefined for non-selectable sections, otherwise
+      // { allSelected, someSelected, selectableCount, onToggleAll }. The
+      // checkbox only ever reflects/controls the rows that are visible and
+      // selectable right now; an indeterminate state signals hidden picks.
+      const sectionHeader = (title, count, selection, actions, collapse) => h(
         'div',
         { className: 'dshmm-section' },
-        selectable
+        selection !== undefined
           ? h(
             'label',
             { className: 'dshmm-selectAll' },
             h('input', {
               type: 'checkbox',
               className: 'dshmm-check',
-              checked: allSelected,
-              disabled: busy || count === 0,
-              onChange: onToggleAll,
+              checked: selection.allSelected,
+              disabled: busy || selection.selectableCount === 0,
+              title: selection.selectableCount === 0 ? t('selectAllUnavailable') : undefined,
+              ref: (node) => {
+                if (node !== null && node !== undefined) node.indeterminate = selection.someSelected === true
+              },
+              onChange: selection.onToggleAll,
             }),
-            allSelected ? t('clearSelection') : t('selectAll'),
+            selection.allSelected ? t('clearSelection') : t('selectAll'),
           )
           : null,
         collapse === undefined
@@ -2198,6 +2914,16 @@ function pendingRecallCards(input) {
             h(
               'div',
               { className: 'dshmm-filterbar' },
+              h('input', {
+                type: 'search',
+                className: 'dshmm-search',
+                value: query,
+                disabled: busy,
+                placeholder: t('searchPlaceholder'),
+                'aria-label': t('searchLabel'),
+                'data-field': 'search',
+                onChange: (event) => setQuery(event.target.value),
+              }),
               h('span', { className: 'dshmm-filterLabel' }, t('filterLabel')),
               h(
                 'select',
@@ -2206,6 +2932,7 @@ function pendingRecallCards(input) {
                   value: roleFilter,
                   disabled: busy,
                   'aria-label': t('filterLabel'),
+                  'data-field': 'role',
                   onChange: (event) => setRoleFilter(event.target.value),
                 },
                 h('option', { value: 'all' }, t('filterAll')),
@@ -2215,59 +2942,191 @@ function pendingRecallCards(input) {
                   t('filterRole', { role: t(role) }),
                 )),
               ),
-              roleFilter === 'all'
+              toolNames.length === 0
                 ? null
-                : h('span', { className: 'dshmm-filterCount' }, t('filterCount', { shown: visibleItems.length, total: items.length })),
+                : h(
+                  'select',
+                  {
+                    className: 'dshmm-select',
+                    value: effectiveToolFilter,
+                    disabled: busy,
+                    'aria-label': t('toolFilterLabel'),
+                    title: t('toolFilterLabel'),
+                    'data-field': 'tool',
+                    onChange: (event) => setToolFilter(event.target.value),
+                  },
+                  h('option', { value: 'all' }, t('toolFilterAll')),
+                  toolNames.map((name) => h('option', { key: name, value: name }, name)),
+                ),
+              h(
+                'select',
+                {
+                  className: 'dshmm-select',
+                  value: sortMode,
+                  disabled: busy,
+                  'aria-label': t('sortLabel'),
+                  title: t('sortLabel'),
+                  'data-field': 'sort',
+                  onChange: (event) => setSortMode(event.target.value),
+                },
+                h('option', { value: 'conversation' }, t('sortConversation')),
+                h('option', { value: 'tokens-desc' }, t('sortTokensDesc')),
+                h('option', { value: 'tokens-asc' }, t('sortTokensAsc')),
+              ),
+              filterActive
+                ? h('span', { className: 'dshmm-filterCount' }, t('filterCount', { shown: filteredItems.length, total: items.length }))
+                : null,
             ),
+            hiddenSelectedSeqs.length === 0
+              ? null
+              : h(
+                'div',
+                { className: 'dshmm-hiddenHint', role: 'status' },
+                h('span', null, t('hiddenSelected', { count: hiddenSelectedSeqs.length })),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dshmm-small',
+                    'data-action': 'clear-hidden',
+                    disabled: busy,
+                    onClick: clearHiddenSelection,
+                  },
+                  t('clearHiddenSelection'),
+                ),
+              ),
             h(
               'div',
-              { className: 'dshmm-cleanbar' },
-              h('span', { className: 'dshmm-cleanlabel' }, t('cleanHint')),
-              h('input', {
-                type: 'number',
-                min: 1,
-                step: 1000,
-                className: 'dshmm-cleaninput',
-                value: cleanBudget,
-                disabled: busy,
-                'aria-label': t('cleanBudget'),
-                placeholder: t('cleanBudget'),
-                onChange: (event) => setCleanBudget(event.target.value),
-              }),
+              { className: 'dshmm-workbench' },
               h(
                 'button',
                 {
                   type: 'button',
-                  className: 'dshmm-small',
-                  disabled: busy,
-                  onClick: () => {
-                    const budget = Number.parseInt(cleanBudget, 10)
-                    if (!Number.isSafeInteger(budget) || budget <= 0) {
-                      setStatus({ kind: 'error', text: t('cleanInvalid') })
-                      return
-                    }
-                    runClean(budget)
-                  },
+                  className: 'dshmm-workbenchToggle',
+                  'aria-expanded': workbenchOpen ? 'true' : 'false',
+                  onClick: () => setWorkbenchOpen((value) => !value),
                 },
-                t('cleanSelected', { count: cleanBudget }),
+                h('span', { className: 'dshmm-chevron' }, workbenchOpen ? '▾' : '▸'),
+                h('span', { className: 'dshmm-sectionTitle' }, t('cleanTitle')),
+                h(
+                  'span',
+                  { className: 'dshmm-workbenchMeta' },
+                  t('cleanSummary', {
+                    strategy: t(`cleanStrategy_${cleanStrategy}`),
+                    budget: cleanBudget,
+                    pinned: pinnedCount,
+                  }),
+                ),
               ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dshmm-small',
-                  disabled: busy,
-                  onClick: () => {
-                    const budget = Number.parseInt(cleanBudget, 10)
-                    if (!Number.isSafeInteger(budget) || budget <= 0) {
-                      setStatus({ kind: 'error', text: t('cleanInvalid') })
-                      return
-                    }
-                    runClean(budget, { dryRun: true })
-                  },
-                },
-                t('cleanPreview'),
-              ),
+              workbenchOpen
+                ? h(
+                  React.Fragment,
+                  null,
+                  h(
+                    'div',
+                    { className: 'dshmm-workbenchRow' },
+                    h('span', { className: 'dshmm-filterLabel' }, t('cleanBudget')),
+                    h('input', {
+                      type: 'number',
+                      min: 1,
+                      step: 1000,
+                      className: 'dshmm-cleaninput',
+                      value: cleanBudget,
+                      disabled: busy,
+                      'aria-label': t('cleanBudget'),
+                      placeholder: t('cleanBudget'),
+                      'data-field': 'clean-budget',
+                      onChange: (event) => setCleanBudget(event.target.value),
+                    }),
+                    h('span', { className: 'dshmm-filterLabel' }, t('cleanStrategy')),
+                    h(
+                      'select',
+                      {
+                        className: 'dshmm-select',
+                        value: cleanStrategy,
+                        disabled: busy,
+                        'aria-label': t('cleanStrategy'),
+                        'data-field': 'clean-strategy',
+                        onChange: (event) => setCleanStrategy(event.target.value),
+                      },
+                      ['space', 'balanced', 'cache'].map((strategy) => h(
+                        'option',
+                        { key: strategy, value: strategy },
+                        t(`cleanStrategy_${strategy}`),
+                      )),
+                    ),
+                    h(
+                      'div',
+                      { className: 'dshmm-workbenchActions' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dshmm-small',
+                          'data-action': 'clean-preview',
+                          disabled: busy,
+                          onClick: runCleanPreview,
+                        },
+                        t('cleanPreview'),
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dshmm-small',
+                          'data-action': 'clean-execute',
+                          'data-danger': 'true',
+                          disabled: busy || !previewUsable,
+                          title: previewUsable ? t('cleanExecuteHint') : t('cleanNeedPreview'),
+                          onClick: runCleanExecute,
+                        },
+                        t('cleanExecute'),
+                      ),
+                    ),
+                  ),
+                  h('div', { className: 'dshmm-note', 'data-note': 'strategy' }, t(`cleanStrategyNote_${cleanStrategy}`)),
+                  h('div', { className: 'dshmm-note' }, t('cleanPolicy')),
+                  h('div', { className: 'dshmm-note' }, t('cleanEstimateNote')),
+                  cleanPreview === undefined
+                    ? null
+                    : h(
+                      React.Fragment,
+                      null,
+                      h('div', { className: 'dshmm-subhead' }, t('cleanPreviewResult')),
+                      h(
+                        'pre',
+                        { className: 'dshmm-pre', 'data-preview': 'clean', 'data-plan': cleanPreview.planId ?? '' },
+                        cleanPreview.text,
+                      ),
+                      previewNote === undefined
+                        ? null
+                        : h('div', { className: 'dshmm-note dshmm-warn' }, previewNote),
+                    ),
+                  h(
+                    'div',
+                    { className: 'dshmm-workbenchRow' },
+                    h('span', { className: 'dshmm-filterLabel' }, t('recommendTitle')),
+                    h(
+                      'div',
+                      { className: 'dshmm-workbenchActions' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dshmm-small',
+                          'data-action': 'recommend',
+                          disabled: busy,
+                          onClick: runRecommend,
+                        },
+                        recommendText === undefined ? t('recommendLoad') : t('recommendRefresh'),
+                      ),
+                    ),
+                  ),
+                  recommendText === undefined
+                    ? null
+                    : h('pre', { className: 'dshmm-pre', 'data-preview': 'recommend' }, recommendText),
+                )
+                : null,
             ),
           ),
           status === undefined
@@ -2299,6 +3158,7 @@ function pendingRecallCards(input) {
                   {
                     type: 'button',
                     className: 'dshmm-small',
+                    'data-action': 'cancel-confirm',
                     disabled: busy,
                     onClick: () => setPending(undefined),
                   },
@@ -2310,6 +3170,7 @@ function pendingRecallCards(input) {
                     type: 'button',
                     className: 'dshmm-small',
                     'data-danger': 'true',
+                    'data-action': 'confirm-delete',
                     disabled: busy,
                     onClick: confirmPending,
                   },
@@ -2335,34 +3196,43 @@ function pendingRecallCards(input) {
                       sectionHeader(
                         t('turnsSection'),
                         turnGroups.length,
-                        allTurnsSelected,
-                        toggleAllTurns,
+                        {
+                          allSelected: allTurnsSelected,
+                          someSelected: someTurnsSelected,
+                          selectableCount: turnGroups.length,
+                          onToggleAll: toggleAllTurns,
+                        },
                         h(
                           'button',
                           {
                             type: 'button',
                             className: 'dshmm-small',
                             'data-danger': 'true',
+                            'data-action': 'delete-selected-turns',
                             disabled: busy || selectedTurns.length === 0,
                             onClick: () => setPending({ kind: 'turns', seqs: selectedTurns }),
                           },
                           t('deleteSelected', { count: selectedTurns.length }),
                         ),
-                        true,
                       ),
                       turnGroups.map(renderTurn),
                     ),
                   sectionHeader(
                     t('currentSection'),
                     items.length,
-                    allCurrentSelected,
-                    toggleAllCurrent,
+                    {
+                      allSelected: allCurrentSelected,
+                      someSelected: someCurrentSelected,
+                      selectableCount: selectableVisible.length,
+                      onToggleAll: toggleAllCurrent,
+                    },
                     h(
                       'button',
                       {
                         type: 'button',
                         className: 'dshmm-small',
                         'data-danger': 'true',
+                        'data-action': 'delete-selected-messages',
                         disabled: busy || currentSelectedSeqs.length === 0,
                         onClick: () => setPending({
                           kind: 'msgs',
@@ -2372,14 +3242,13 @@ function pendingRecallCards(input) {
                       },
                       t('deleteSelected', { count: currentSelectedSeqs.length }),
                     ),
-                    true,
                     { collapsed: currentCollapsed, onToggle: () => setCurrentCollapsed((value) => !value) },
                   ),
                   items.length === 0
                     ? h('div', { className: 'dshmm-empty' }, t('empty'))
                     : currentCollapsed
                       ? null
-                      : visibleItems.length === 0
+                      : filteredItems.length === 0
                         ? h('div', { className: 'dshmm-empty' }, t('filterEmpty'))
                         : visibleItems.map(renderCurrent),
 
@@ -2388,7 +3257,7 @@ function pendingRecallCards(input) {
                     : h(
                       React.Fragment,
                       null,
-                      sectionHeader(t('pendingSection'), pendingGroups.length, false, undefined, null, false),
+                      sectionHeader(t('pendingSection'), pendingGroups.length, undefined, null),
                       h('div', { className: 'dshmm-banner' }, t('pendingHint')),
                       pendingGroups.map(renderPending),
                     ),
@@ -2401,19 +3270,23 @@ function pendingRecallCards(input) {
                       sectionHeader(
                         t('deletedSection'),
                         deleted.length,
-                        allDeletedSelected,
-                        toggleAllDeleted,
+                        {
+                          allSelected: allDeletedSelected,
+                          someSelected: someDeletedSelected,
+                          selectableCount: restorableDeleted.length,
+                          onToggleAll: toggleAllDeleted,
+                        },
                         h(
                           'button',
                           {
                             type: 'button',
                             className: 'dshmm-small',
+                            'data-action': 'restore-selected',
                             disabled: busy || deletedSelectedSeqs.length === 0,
                             onClick: () => run('restore', deletedSelectedSeqs),
                           },
                           t('restoreSelected', { count: deletedSelectedSeqs.length }),
                         ),
-                        restorableDeleted.length > 0,
                       ),
                       deleted.map(renderDeleted),
                     ),
@@ -2450,6 +3323,7 @@ function pendingRecallCards(input) {
                 {
                   type: 'button',
                   className: 'dshmm-small',
+                  'data-action': 'undo-last',
                   disabled: busy,
                   onClick: runUndo,
                 },
