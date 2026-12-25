@@ -6,7 +6,7 @@ A DSH (DeepSeek Harness) plugin that adds a **Context manager** entry to the ses
 
 - Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.12.0` · License: MIT
 - Type: Cordis bundle (Host half + Web Client half), plain JavaScript, **no build step, no third-party dependencies**
-- Compatible with DSH `0.2.1-rc.2` and above (`0.2.2-rc.5` verified)
+- Compatible with DSH `0.2.1-rc.2` and above (`0.2.2-rc.5` verified for 1.12.0; 2.0.0 UI verified on `0.3.0-rc.5`)
 
 > ⭐ **If it helps, a star is nice.**
 
@@ -35,7 +35,7 @@ The bundle id stays `include:context-manager` and the session log format is unch
 
 ## Requirements
 
-- DSH `0.2.1-rc.2`+ (`0.2.2-rc.5` verified); a running session is required.
+- DSH `0.2.1-rc.2`+ (`0.2.2-rc.5` verified for 1.12.0; 2.0.0 UI verified on `0.3.0-rc.5`); a running session is required.
 - Local compaction needs a loaded backend (e.g. `dsh-compaction-basic`); everything else works without it.
 - Purely local: no network calls, no data exfiltration.
 
