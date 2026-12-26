@@ -5,6 +5,8 @@ import assert from 'node:assert/strict'
 const {
   deletedFromSurface,
   formatBatches,
+  latestRestorableAutoBatch,
+  manualUndoCandidates,
   pickUndoBatch,
   tombstoneData,
 } = await import(new URL('../core.js', import.meta.url).href)
@@ -257,4 +259,51 @@ test('deletedFromSurface: legacy tombstones without batchId report undefined bat
   assert.equal(records.length, 1, 'legacy kind is still recognized')
   assert.equal(records[0].batchId, undefined)
   assert.equal(records[0].restorable, true)
+})
+
+// --------------------------------------------------------- structured undo state
+
+test('manualUndoCandidates: live applied manual batches only, newest first, real ids and safe counts', () => {
+  const batches = [
+    ledger({ recordSeq: 100, batchId: 'manual-clean-full', op: 'clean', seqs: [1], tombstoneSeqs: [30], count: 3, result: 'applied' }),
+    ledger({ recordSeq: 110, batchId: 'manual-clean-full', op: 'clean', seqs: [2], tombstoneSeqs: [], count: 0, result: 'skipped' }),
+    ledger({ recordSeq: 120, batchId: 'pending-batch', op: 'delete', tombstoneSeqs: [31], count: 1, result: 'queued' }),
+    ledger({ recordSeq: 130, batchId: 'undone-batch', op: 'delete', tombstoneSeqs: [32], count: 1, result: 'applied' }),
+    ledger({ recordSeq: 140, batchId: 'undo-row', op: 'undo', seqs: [130], tombstoneSeqs: [], reason: 'undone-batch', result: 'applied' }),
+    ledger({ recordSeq: 150, batchId: 'absorbed-batch', op: 'delete', seqs: [4], tombstoneSeqs: [], result: 'skipped' }),
+    ledger({ recordSeq: 160, batchId: 'auto-only-batch', op: 'auto-prune', tombstoneSeqs: [33], count: 1, result: 'applied' }),
+    ledger({ recordSeq: 165, batchId: 'already-restored-batch', op: 'delete', tombstoneSeqs: [35], count: 1, result: 'applied' }),
+    ledger({ recordSeq: 170, batchId: 'new-lighten', op: 'lighten', tombstoneSeqs: [34], count: 1, result: 'applied' }),
+  ]
+  const candidates = manualUndoCandidates(batches, [30, 31, 32, 33, 34, 99])
+  assert.deepEqual(candidates.map((entry) => entry.batchId), ['new-lighten', 'manual-clean-full'])
+  assert.equal(candidates[0].op, 'lighten')
+  assert.equal(candidates[0].count, 1)
+  assert.equal(candidates[0].restorableCount, 1)
+  assert.equal(candidates[1].op, 'clean')
+  assert.equal(candidates[1].count, 3, 'skipped absorbed rows do not inflate the applied message count')
+  assert.equal(candidates[1].restorableCount, 1)
+  assert.deepEqual(candidates[1].restorableSeqs, [30])
+  assert.equal(candidates.some((entry) => entry.batchId === 'auto-only-batch'), false, 'auto-prune has its own restore path')
+})
+
+test('manualUndoCandidates: empty, fully restored, malformed ledgers are safe', () => {
+  assert.deepEqual(manualUndoCandidates(undefined, [1]), [])
+  assert.deepEqual(manualUndoCandidates([null, 42, {}, ledger({ tombstoneSeqs: [] })], [1]), [])
+  assert.deepEqual(manualUndoCandidates([ledger({ tombstoneSeqs: [7], result: 'applied' })], []), [])
+})
+
+test('latestRestorableAutoBatch: skips empty newer batches and respects undo records', () => {
+  const batches = [
+    ledger({ recordSeq: 160, batchId: 'auto-old', op: 'auto-prune', tombstoneSeqs: [33, 34], count: 2, result: 'applied' }),
+    ledger({ recordSeq: 180, batchId: 'auto-new-empty', op: 'auto-prune', tombstoneSeqs: [35], count: 1, result: 'applied' }),
+  ]
+  const picked = latestRestorableAutoBatch(batches, [33, 34])
+  assert.equal(picked.batchId, 'auto-old')
+  assert.equal(picked.count, 2)
+  assert.deepEqual(picked.restorableSeqs, [33, 34])
+  assert.equal(latestRestorableAutoBatch(batches, [35]).batchId, 'auto-new-empty', 'a live record in the newer batch is restorable')
+  assert.equal(latestRestorableAutoBatch(batches, [36]), undefined, 'no live tombstone means no restorable batch')
+  const undone = [...batches, ledger({ recordSeq: 190, batchId: 'undo-auto', op: 'undo', reason: 'auto-old', tombstoneSeqs: [], result: 'applied' })]
+  assert.equal(latestRestorableAutoBatch(undone, [33, 34])?.batchId, undefined)
 })

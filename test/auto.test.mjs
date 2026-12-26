@@ -268,12 +268,13 @@ test('formatAutoBrief / formatAutoStatus: quiet one-liner and detailed on-demand
     pins: 1,
     recent: [
       { placeholderSeq: 41, turn: 2, tool: 'read', charsBefore: 12000, freedTokens: 1800 },
-      { placeholderSeq: 42, turn: 2, tool: 'pwsh', charsBefore: 4000, freedTokens: 700 },
+      { placeholderSeq: 42, turn: 2, appliedTurn: 3, appliedStep: 1, tool: 'pwsh', charsBefore: 4000, freedTokens: 700 },
     ],
   })
   assert.ok(on.includes('本会话覆盖了补丁默认值'), on)
   assert.ok(on.includes('已固定跳过 1 条'), on)
-  assert.ok(on.includes('#41 · turn 2 · read · 12000 chars ≈1800 tok'), on)
+  assert.ok(on.includes('#41 · 原 turn 2 → 清理时 turn/step 未知（旧记录未记） · read · 12000 chars ≈1800 tok'), on)
+  assert.ok(on.includes('#42 · 原 turn 2 → 清理时 turn 3 step 1 · pwsh · 4000 chars ≈700 tok'), on)
   assert.ok(on.includes('/ctxmgr auto preview'), on)
   assert.ok(on.includes('豁免 skill, write, edit, task'), on)
 })

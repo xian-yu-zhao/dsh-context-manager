@@ -1497,6 +1497,136 @@ export function pickUndoBatch(batches, batchId = undefined) {
   return matches[matches.length - 1]
 }
 
+/**
+ * Manual batches that can still be undone right now, newest first.
+ *
+ * A batch is only listed when it actually landed (at least one `applied`
+ * ledger row), has not been undone (no `undo` row names it), and still owns a
+ * live deletion record. This deliberately drops:
+ * - pending/queued work: it has no applied tombstone to restore yet;
+ * - already undone batches: an undo reason or an empty live set proves it;
+ * - absorbed targets: a later skipped row in the same batch contributes no
+ *   deletion record, so it can never inflate the count;
+ * - background auto-prune batches: they have their own `auto undo` entry.
+ *
+ * `count` is the number of messages the applied rows removed; `restorableCount`
+ * counts distinct live deletion records (tombstones) that undo can restore.
+ * They can differ when one deletion group has several messages.
+ * @param batches - ledger entries from the Host, in log order.
+ * @param liveSeqs - current surface nodes (array or Set).
+ */
+export function manualUndoCandidates(batches, liveSeqs = []) {
+  if (!Array.isArray(batches)) return []
+  const live = liveSeqs instanceof Set ? liveSeqs : new Set(Array.isArray(liveSeqs) ? liveSeqs : [])
+  const undoneIds = new Set()
+  for (const entry of batches) {
+    if (entry !== null && typeof entry === 'object'
+      && entry.op === 'undo' && typeof entry.reason === 'string') undoneIds.add(entry.reason)
+  }
+  const groups = new Map()
+  for (const entry of batches) {
+    if (entry === null || typeof entry !== 'object' || typeof entry.batchId !== 'string'
+      || entry.batchId.length === 0) continue
+    if (entry.op === 'auto-prune' || entry.op === 'undo' || undoneIds.has(entry.batchId)) continue
+    let group = groups.get(entry.batchId)
+    if (group === undefined) {
+      group = []
+      groups.set(entry.batchId, group)
+    }
+    group.push(entry)
+  }
+  const candidates = []
+  for (const [batchId, entries] of groups) {
+    const applied = entries.filter((entry) => entry.result === 'applied')
+    if (applied.length === 0) continue
+    const restorableSeqs = []
+    const seen = new Set()
+    let count = 0
+    for (const row of applied) {
+      for (const seq of Array.isArray(row.tombstoneSeqs) ? row.tombstoneSeqs : []) {
+        if (!Number.isSafeInteger(seq) || !live.has(seq) || seen.has(seq)) continue
+        seen.add(seq)
+        restorableSeqs.push(seq)
+      }
+      if (Number.isSafeInteger(row.count) && row.count > 0) count += row.count
+      else if (Array.isArray(row.seqs)) count += row.seqs.length
+    }
+    if (restorableSeqs.length === 0) continue
+    const last = applied[applied.length - 1]
+    candidates.push({
+      batchId,
+      op: applied[0].op,
+      count,
+      restorableCount: restorableSeqs.length,
+      restorableSeqs,
+      recordSeq: Number.isSafeInteger(last.recordSeq) ? last.recordSeq : null,
+      time: Number.isFinite(last.time) ? last.time : null,
+      result: 'applied',
+    })
+  }
+  return candidates.sort((a, b) => (b.recordSeq ?? -1) - (a.recordSeq ?? -1))
+}
+
+/**
+ * The most recent still-restorable auto-prune batch, or undefined.
+ *
+ * Sharing this with `auto undo` and the structured UI state keeps "restore the
+ * recent automatic batch" and the button's enabled/count state in lockstep.
+ * Only deletion records still present on the surface count as restorable.
+ * @param batches - ledger entries from the Host, in log order.
+ * @param liveSeqs - current surface nodes (array or Set).
+ */
+export function latestRestorableAutoBatch(batches, liveSeqs = []) {
+  if (!Array.isArray(batches)) return undefined
+  const live = liveSeqs instanceof Set ? liveSeqs : new Set(Array.isArray(liveSeqs) ? liveSeqs : [])
+  const undoneIds = new Set()
+  for (const entry of batches) {
+    if (entry !== null && typeof entry === 'object'
+      && entry.op === 'undo' && typeof entry.reason === 'string') undoneIds.add(entry.reason)
+  }
+  const groups = new Map()
+  for (const entry of batches) {
+    if (entry === null || typeof entry !== 'object' || entry.op !== 'auto-prune'
+      || typeof entry.batchId !== 'string' || entry.batchId.length === 0
+      || undoneIds.has(entry.batchId)) continue
+    let group = groups.get(entry.batchId)
+    if (group === undefined) {
+      group = []
+      groups.set(entry.batchId, group)
+    }
+    group.push(entry)
+  }
+  let best
+  for (const [batchId, entries] of groups) {
+    const restorableSeqs = []
+    const seen = new Set()
+    for (const row of entries) {
+      for (const seq of Array.isArray(row.tombstoneSeqs) ? row.tombstoneSeqs : []) {
+        if (!Number.isSafeInteger(seq) || !live.has(seq) || seen.has(seq)) continue
+        seen.add(seq)
+        restorableSeqs.push(seq)
+      }
+    }
+    if (restorableSeqs.length === 0) continue
+    const last = entries[entries.length - 1]
+    const recordSeq = Number.isSafeInteger(last.recordSeq) ? last.recordSeq : -1
+    if (best === undefined || recordSeq > best.recordSeq) {
+      best = {
+        batchId,
+        op: 'auto-prune',
+        count: restorableSeqs.length,
+        restorableCount: restorableSeqs.length,
+        restorableSeqs,
+        tombstoneSeqs: restorableSeqs,
+        recordSeq,
+        time: Number.isFinite(last.time) ? last.time : null,
+        result: 'applied',
+      }
+    }
+  }
+  return best
+}
+
 /** Human-readable label for a ledger result. */
 function batchResultLabel(result) {
   return result === 'applied'
@@ -1580,7 +1710,16 @@ export function formatBatches(batches, limit = 20) {
     const undoRow = entry.op === 'undo'
     const unit = undoRow ? '条删除记录' : entry.op === 'auto-prune' ? '条工具结果' : '条消息'
     const tokenText = undoRow ? '—' : `≈${tokens.toLocaleString('en-US')} tok`
-    lines.push(`#${entry.recordSeq} ${short} · ${entry.op} · ${count} ${unit} · ${tokenText} · ${result}${reason}`)
+    let appliedAt = ''
+    if (entry.op === 'auto-prune') {
+      const located = [...group.entries].reverse().find((candidate) => (
+        Number.isSafeInteger(candidate.appliedTurn) && Number.isSafeInteger(candidate.appliedStep)
+      ))
+      appliedAt = located === undefined
+        ? ' · 清理时 turn/step 未知'
+        : ` · 清理时 turn ${located.appliedTurn} step ${located.appliedStep}`
+    }
+    lines.push(`#${entry.recordSeq} ${short} · ${entry.op} · ${count} ${unit} · ${tokenText} · ${result}${reason}${appliedAt}`)
   }
   if (collapsed.length > shown.length) lines.push(`…另 ${collapsed.length - shown.length} 个更早的批次未展开`)
   lines.push('', '撤销最近一次：/ctxmgr undo-batch',
@@ -1880,7 +2019,14 @@ export function formatAutoStatus(info = {}) {
     if (recent.length > 0) {
       lines.push('最近清理（/ctxmgr restore <序号> 可恢复单条，恢复后会固定不再被自动清理）：')
       for (const entry of recent) {
-        lines.push(`  #${entry.placeholderSeq} · turn ${entry.turn} · ${entry.tool} · ${entry.charsBefore} chars ≈${entry.freedTokens} tok`)
+        const originalTurn = Number.isSafeInteger(entry.originalTurn)
+          ? entry.originalTurn
+          : Number.isSafeInteger(entry.turn) && entry.turn >= 0 ? entry.turn : null
+        const originalLabel = originalTurn === null ? '原 turn 未知' : `原 turn ${originalTurn}`
+        const appliedLabel = Number.isSafeInteger(entry.appliedTurn) && Number.isSafeInteger(entry.appliedStep)
+          ? `清理时 turn ${entry.appliedTurn} step ${entry.appliedStep}`
+          : '清理时 turn/step 未知（旧记录未记）'
+        lines.push(`  #${entry.placeholderSeq} · ${originalLabel} → ${appliedLabel} · ${entry.tool} · ${entry.charsBefore} chars ≈${entry.freedTokens} tok`)
       }
     }
   }

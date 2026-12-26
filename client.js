@@ -817,7 +817,32 @@ function pendingRecallCards(input) {
       estimated: '估算值：ASCII 按 4 字符 ≈ 1 token、中日韩与全角字符约 1 字符 1 token，密集 JSON 仍是近似值',
       totalTokens: '当前总占用 ≈{tokens} tokens（估算）',
       cleanHint: '清理仅选取大体积工具/助手消息，按估算 token 降序，用户消息与最近 3 条受保护',
-      autoToggleHint: '点击开启或关闭本会话的自动清理（旧工具结果占位，可恢复）',
+      autoSettings: '自动清理',
+      autoStateOn: '本会话：开启',
+      autoStateOff: '本会话：关闭',
+      autoEnable: '开启本会话自动清理',
+      autoDisable: '关闭本会话自动清理',
+      autoOffNote: '关闭只影响后续自动清理，已替换的结果不会自动恢复。',
+      autoRules: '保留最近 {turns} 个已结束轮次 · 仅清理至少 {chars} 字的结果',
+      autoExcluded: '跳过这些工具：{tools}',
+      autoPreviewAction: '预览下一轮（只读）',
+      autoPreviewNote: '这是按当前会话估算的预览；设置或上下文变化后请重新预览。',
+      autoRestoreBatch: '恢复这批自动清理（{count} 条）',
+      autoHistoryLabel: '近期自动清理',
+      autoHistoryRow: '#{seq} · {tool} · 原结果第 {original} 轮 → {applied}',
+      autoAppliedAt: '第 {turn} 轮 / 第 {step} 步清理',
+      autoAppliedUnknown: '清理时间未记录',
+      statusUnavailable: '暂时无法读取清理状态。',
+      retryStatus: '重新读取',
+      batchHistory: '可撤销的手动批次',
+      batchUndo: '撤销此批次',
+      batchUndoThis: '撤销本次',
+      batchWait: '尚未提供撤销；待生效的清理可在生效后撤销。',
+      batchRow: '{operation} · #{id} · {count} 条可恢复',
+      batchOps: '清理',
+      batchDelete: '删除消息',
+      batchDeleteTurn: '删除整轮',
+      batchLighten: '轻量化',
       protectedUser: '用户消息受保护',
       filterLabel: '过滤',
       filterAll: '全部',
@@ -889,8 +914,6 @@ function pendingRecallCards(input) {
       tokenSuffix: '≈{tokens} tok',
       cleanNote: '清理使用启发式估算，实际释放可能略有偏差',
       cleaned: '已按预算清理，目标释放 {tokens} tokens（估算）',
-      undoLast: '撤销上次操作',
-      undoDone: '已提交撤销，下一回合恢复。',
       batchLabel: '批次 {id}',
       cleanBudget: '预算',
       cleanInvalid: '请输入正整数 token 预算。',
@@ -975,7 +998,32 @@ function pendingRecallCards(input) {
       estimated: 'Estimate: ASCII ≈ 4 characters per token, CJK / full-width ≈ 1 token per character; dense JSON stays approximate',
       totalTokens: 'Current usage ≈{tokens} tokens (estimated)',
       cleanHint: 'Cleaning picks only large tool/assistant messages ranked by estimated tokens; user messages and the most recent 3 messages are protected',
-      autoToggleHint: 'Click to toggle auto-prune for this session (older tool results become recoverable placeholders)',
+      autoSettings: 'Auto-prune',
+      autoStateOn: 'This session: on',
+      autoStateOff: 'This session: off',
+      autoEnable: 'Enable auto-prune for this session',
+      autoDisable: 'Disable auto-prune for this session',
+      autoOffNote: 'Turning this off only affects future pruning. Previously pruned results are not restored automatically.',
+      autoRules: 'Keeps {turns} recent finished turns · only prunes results of at least {chars} characters',
+      autoExcluded: 'Excluded tools: {tools}',
+      autoPreviewAction: 'Preview next turn (read-only)',
+      autoPreviewNote: 'Based on the current session. Preview again if settings or context change.',
+      autoRestoreBatch: 'Restore this auto-prune batch ({count} results)',
+      autoHistoryLabel: 'Recent auto-pruning',
+      autoHistoryRow: '#{seq} · {tool} · result from turn {original} → {applied}',
+      autoAppliedAt: 'pruned in turn {turn} / step {step}',
+      autoAppliedUnknown: 'pruning time not recorded',
+      statusUnavailable: 'Cleanup status is unavailable.',
+      retryStatus: 'Reload status',
+      batchHistory: 'Undoable manual batches',
+      batchUndo: 'Undo this batch',
+      batchUndoThis: 'Undo this change',
+      batchWait: 'Undo is not available yet. Queued cleanups can be undone after they apply.',
+      batchRow: '{operation} · #{id} · {count} restorable',
+      batchOps: 'Cleanup',
+      batchDelete: 'Message deletion',
+      batchDeleteTurn: 'Turn deletion',
+      batchLighten: 'Lightening',
       protectedUser: 'User messages protected',
       filterLabel: 'Filter',
       filterAll: 'All',
@@ -1047,8 +1095,6 @@ function pendingRecallCards(input) {
       tokenSuffix: '≈{tokens} tok',
       cleanNote: 'Cleaning uses heuristic estimates; actual relief may differ',
       cleaned: 'Cleaned toward {tokens} tokens (estimated)',
-      undoLast: 'Undo last batch',
-      undoDone: 'Undo queued; restores on the next turn.',
       batchLabel: 'batch {id}',
       cleanBudget: 'Budget',
       cleanInvalid: 'Enter a positive integer token budget.',
@@ -1145,9 +1191,6 @@ function pendingRecallCards(input) {
 .dshmm-cleanlabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);flex:auto;min-width:0}
 .dshmm-cleaninput{appearance:none;border:0.5px solid var(--dsw-alias-border-l2);border-radius:6px;padding:4px 8px;font:inherit;font-size:11px;line-height:16px;width:96px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
 .dshmm-cleaninput:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
-.dshmm-autoline{appearance:none;border:0;background:none;padding:0;font:inherit;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);opacity:.75;cursor:pointer;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:left}
-.dshmm-autoline:hover:not(:disabled){opacity:1;text-decoration:underline}
-.dshmm-autoline:disabled{cursor:default;opacity:.45}
 .dshmm-chip{flex:none;font-size:10px;line-height:15px;padding:0 6px;margin-top:2px;border-radius:5px;white-space:nowrap}
 .dshmm-chipProtect{color:var(--dsw-alias-brand-primary);background:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent)}
 .dshmm-filterbar{display:flex;align-items:center;gap:8px;margin:8px 20px 0;flex:none;flex-wrap:wrap}
@@ -1586,6 +1629,29 @@ function pendingRecallCards(input) {
       return Number.isSafeInteger(budget) && budget > 0 ? budget : undefined
     }
 
+    const validBatchId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+
+    function mutationReceipt(text) {
+      if (typeof text !== 'string') return { text }
+      const marker = /(?:^|\r?\n)batch:([A-Za-z0-9_-]{1,128})\s*$/.exec(text)
+      return marker === null ? { text } : { text: text.slice(0, marker.index), batchId: marker[1] }
+    }
+
+    function cleanupRevisions(entries) {
+      let state = -1
+      let preview = -1
+      for (const entry of entries) {
+        const event = entry?.event
+        if (typeof event?.type !== 'string' || !Number.isSafeInteger(event.seq)) continue
+        if (/^(plugin:(?:context-manager|message-manager)\/(?:batch|ack|auto-setting)$|compaction\/)/.test(event.type)) {
+          state = Math.max(state, event.seq)
+        } else if (/^(plugin:context-manager\/(?:pin|auto-pin)$|turn\/(?:start|end)$|tool\/result$)/.test(event.type)) {
+          preview = Math.max(preview, event.seq)
+        }
+      }
+      return { state, preview: Math.max(state, preview) }
+    }
+
     /** Largest durable event seq in a session window, or -1 when there is none. */
     function maxEventSeq(entries) {
       let max = -1
@@ -1978,8 +2044,13 @@ function pendingRecallCards(input) {
       const [sortMode, setSortMode] = useState('conversation')
       const [lightenTarget, setLightenTarget] = useState(undefined)
       const [pinsBaseline, setPinsBaseline] = useState(undefined)
-      const [autoBrief, setAutoBrief] = useState(undefined)
-      const [autoBusy, setAutoBusy] = useState(false)
+      const [cleanupState, setCleanupState] = useState(undefined)
+      const [cleanupStateError, setCleanupStateError] = useState(false)
+      const [autoOpen, setAutoOpen] = useState(false)
+      const [autoPreview, setAutoPreview] = useState(undefined)
+      const receiptBatch = status?.batchId
+      const cleanupRequest = useRef(0)
+      const cleanupRevision = useMemo(() => cleanupRevisions(window.entries), [window])
       const entriesRef = useRef(window.entries)
       entriesRef.current = window.entries
       // `hasMore: true` means older events are still unloaded (paged window).
@@ -2021,38 +2092,36 @@ function pendingRecallCards(input) {
         if (windowHasMore) loadPins()
       }, [loadPins, windowHasMore])
 
-      const refreshAutoBrief = useCallback(async () => {
+      const refreshCleanupState = useCallback(async () => {
+        const request = ++cleanupRequest.current
         try {
-          const execution = await manager.executeCommand(sessionId, '/ctxmgr auto brief')
+          const execution = await manager.executeCommand(sessionId, '/ctxmgr ui-status')
           const result = execution?.result !== undefined ? execution.result : execution
-          if (result !== undefined && result !== null && result.kind === 'success' && typeof result.text === 'string') {
-            setAutoBrief(result.text)
-          }
-        } catch (_error) {
-          // Quiet by design: without the brief the muted line simply stays hidden.
+          if (result?.kind !== 'success' || typeof result.text !== 'string') throw new Error('Unavailable')
+          const data = JSON.parse(result.text)
+          if (data?.sessionId !== sessionId || !['on', 'off'].includes(data.auto?.effective)
+            || !Array.isArray(data.undo?.manual)) throw new Error('Invalid cleanup state')
+          if (request !== cleanupRequest.current) return
+          setCleanupState(data)
+          setCleanupStateError(false)
+        } catch {
+          if (request !== cleanupRequest.current) return
+          setCleanupState(undefined)
+          setCleanupStateError(true)
         }
       }, [manager, sessionId])
 
       useEffect(() => {
-        refreshAutoBrief()
-      }, [refreshAutoBrief])
+        refreshCleanupState()
+        return () => { cleanupRequest.current += 1 }
+      }, [refreshCleanupState, cleanupRevision.state])
 
-      const toggleAuto = async () => {
-        if (busy || autoBusy || autoBrief === undefined) return
-        setAutoBusy(true)
-        try {
-          const execution = await manager.executeCommand(sessionId, '/ctxmgr auto toggle')
-          const result = execution?.result !== undefined ? execution.result : execution
-          if (result !== undefined && result !== null && result.kind === 'error') {
-            setStatus({ kind: 'error', text: typeof result.text === 'string' && result.text.length > 0 ? result.text : t('failed') })
-          }
-          await refreshAutoBrief()
-        } catch (_error) {
-          // Quiet by design: a transport failure does not interrupt the dialog.
-        } finally {
-          setAutoBusy(false)
-        }
-      }
+      const auto = cleanupState?.auto
+      const autoRulesKey = JSON.stringify([auto?.effective, auto?.visible])
+      const manualBatches = (cleanupState?.undo.manual ?? []).filter((row) => (
+        validBatchId(row?.batchId) && row.op !== 'auto-prune' && row.restorableCount > 0
+      ))
+      const restorableReceipt = manualBatches.some((row) => row.batchId === receiptBatch)
 
       useEffect(() => {
         const panel = panelRef.current
@@ -2253,6 +2322,35 @@ function pendingRecallCards(input) {
         return t('noResponse')
       }
 
+      const showMutationReceipt = (result, fallback, tracked = true) => {
+        const receipt = tracked ? mutationReceipt(resultText(result)) : { text: resultText(result) }
+        setStatus({ kind: 'success', text: receipt.text || fallback, batchId: receipt.batchId })
+        void refreshCleanupState()
+      }
+
+      const runAuto = async (action) => {
+        if (busy || auto === undefined) return
+        setBusy(true)
+        setStatus(undefined)
+        setAutoPreview(undefined)
+        try {
+          const result = await executeLine(`/ctxmgr auto ${action}`)
+          const text = resultText(result)
+          if (text === undefined) {
+            setStatus({ kind: 'error', text: failureText(result) })
+          } else if (action === 'preview') {
+            setAutoPreview({ text, revision: cleanupRevision.preview, rules: autoRulesKey })
+          } else {
+            setStatus({ kind: 'success', text })
+            await refreshCleanupState()
+          }
+        } catch (error) {
+          setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
       const run = async (kind, seqs) => {
         if (busy || seqs.length === 0) return
         setBusy(true)
@@ -2269,7 +2367,7 @@ function pendingRecallCards(input) {
             : kind === 'deleteturn'
               ? t('turnsDeleted', { count: seqs.length })
               : t('deleted', { count: seqs.length })
-          setStatus({ kind: 'success', text: resultText(result) ?? fallback })
+          showMutationReceipt(result, fallback, kind !== 'restore')
           if (kind === 'delete') setSelectedItems(new Set())
           else if (kind === 'deleteturn') setSelectedTurnSet(new Set())
           else setSelectedDeleted(new Set())
@@ -2350,9 +2448,8 @@ function pendingRecallCards(input) {
             setStatus({ kind: 'error', text: failureText(result) })
             return
           }
-          const text = resultText(result) ?? t('cleaned', { tokens: budget.toLocaleString('en-US') })
           setCleanPreview(undefined)
-          setStatus({ kind: 'success', text })
+          showMutationReceipt(result, t('cleaned', { tokens: budget.toLocaleString('en-US') }))
           setSelectedItems(new Set())
         } catch (error) {
           setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
@@ -2409,7 +2506,7 @@ function pendingRecallCards(input) {
             setStatus({ kind: 'error', text: failureText(result) })
             return
           }
-          setStatus({ kind: 'success', text: resultText(result) ?? t('lightenQueued', { seq }) })
+          showMutationReceipt(result, t('lightenQueued', { seq }))
           setLightenTarget(undefined)
         } catch (error) {
           setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
@@ -2442,25 +2539,88 @@ function pendingRecallCards(input) {
         }
       }
 
-      const runUndo = async () => {
-        if (busy) return
+      const runUndo = async (batchId) => {
+        if (busy || !validBatchId(batchId)) return
         setBusy(true)
         setStatus(undefined)
         setPending(undefined)
         try {
-          const result = await executeLine('/ctxmgr undo-batch')
-          if (!isSuccess(result)) {
+          const result = await executeLine(`/ctxmgr undo-batch ${batchId}`)
+          const text = resultText(result)
+          if (text === undefined) {
             setStatus({ kind: 'error', text: failureText(result) })
             return
           }
-          setStatus({ kind: 'success', text: resultText(result) ?? t('undoDone') })
+          setStatus({ kind: 'success', text })
           setSelectedDeleted(new Set())
         } catch (error) {
           setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
         } finally {
+          await refreshCleanupState()
           setBusy(false)
         }
       }
+
+      const batchButton = (batchId, action, label) => h('button', {
+        type: 'button', className: 'dshmm-small', 'data-action': action,
+        disabled: busy, onClick: () => runUndo(batchId),
+      }, label)
+
+      const renderAutoSettings = () => {
+        if (!autoOpen) return null
+        const latest = auto?.recentRestorable
+        return h('div', { className: 'dshmm-workbench', 'data-section': 'auto-prune' },
+          h('h3', { className: 'dshmm-sectionTitle' }, t('autoSettings')),
+          auto === undefined
+            ? h('div', { role: 'status' }, cleanupStateError ? t('statusUnavailable') : t('busy'),
+              cleanupStateError ? h('button', {
+                type: 'button', className: 'dshmm-small', onClick: refreshCleanupState,
+              }, t('retryStatus')) : null)
+            : h(React.Fragment, null,
+              h('div', { className: 'dshmm-note' }, t(auto.effective === 'on' ? 'autoStateOn' : 'autoStateOff'),
+                ' · ', t('autoRules', { turns: auto.visible?.keepRecentTurns, chars: auto.visible?.minChars })),
+              Array.isArray(auto.visible?.excludedTools) && auto.visible.excludedTools.length > 0
+                ? h('div', { className: 'dshmm-note' }, t('autoExcluded', { tools: auto.visible.excludedTools.join(', ') })) : null,
+              h('div', { className: 'dshmm-note' }, t('autoOffNote')),
+              h('div', { className: 'dshmm-workbenchActions' },
+                h('button', {
+                  type: 'button', className: 'dshmm-small', 'data-action': 'auto-switch', disabled: busy,
+                  onClick: () => runAuto(auto.effective === 'on' ? 'off' : 'on'),
+                }, t(auto.effective === 'on' ? 'autoDisable' : 'autoEnable')),
+                h('button', {
+                  type: 'button', className: 'dshmm-small', 'data-action': 'auto-preview', disabled: busy,
+                  onClick: () => runAuto('preview'),
+                }, t('autoPreviewAction')),
+                validBatchId(latest?.batchId) && latest.count > 0
+                  ? batchButton(latest.batchId, 'auto-restore', t('autoRestoreBatch', { count: latest.count })) : null,
+              ),
+              autoPreview?.revision === cleanupRevision.preview && autoPreview.rules === autoRulesKey
+                ? h(React.Fragment, null,
+                  h('div', { className: 'dshmm-note' }, t('autoPreviewNote')),
+                  h('pre', { className: 'dshmm-pre', 'data-preview': 'auto' }, autoPreview.text)) : null,
+              Array.isArray(auto.recent) && auto.recent.length > 0
+                ? h('details', null,
+                  h('summary', null, t('autoHistoryLabel')),
+                  h('ul', null, auto.recent.map((row) => h('li', { key: row.placeholderSeq }, t('autoHistoryRow', {
+                    seq: row.placeholderSeq, tool: row.tool, original: row.originalTurn ?? '—',
+                    applied: Number.isSafeInteger(row.appliedTurn) && Number.isSafeInteger(row.appliedStep)
+                      ? t('autoAppliedAt', { turn: row.appliedTurn, step: row.appliedStep }) : t('autoAppliedUnknown'),
+                  }))))) : null,
+            ),
+        )
+      }
+
+      const renderManualBatches = () => manualBatches.length === 0 ? null : h(
+        'details', { className: 'dshmm-workbench', 'data-section': 'undo-batches' },
+        h('summary', null, t('batchHistory')),
+        manualBatches.map((row) => h('div', { key: row.batchId, className: 'dshmm-workbenchActions' },
+          h('span', null, t('batchRow', {
+            operation: t(({ delete: 'batchDelete', 'delete-turn': 'batchDeleteTurn', lighten: 'batchLighten' })[row.op] ?? 'batchOps'),
+            id: row.batchId.slice(0, 8), count: row.restorableCount,
+          })),
+          batchButton(row.batchId, 'undo-batch', t('batchUndo')),
+        )),
+      )
 
       const confirmPending = () => {
         if (pending === undefined) return
@@ -3135,6 +3295,9 @@ function pendingRecallCards(input) {
               'div',
               { className: 'dshmm-banner', 'data-kind': status.kind, role: 'status' },
               status.text,
+              receiptBatch === undefined ? null : restorableReceipt
+                ? batchButton(receiptBatch, 'undo-this', t('batchUndoThis'))
+                : h('div', { className: 'dshmm-note' }, t('batchWait')),
             ),
           pending === undefined
             ? null
@@ -3181,6 +3344,8 @@ function pendingRecallCards(input) {
           h(
             'div',
             { className: 'dshmm-list', ref: listRef },
+            renderAutoSettings(),
+            renderManualBatches(),
             window.entries.length === 0
               ? h('div', { className: 'dshmm-empty' }, t('notReady'))
               : items.length === 0 && deleted.length === 0 && pendingGroups.length === 0
@@ -3302,33 +3467,16 @@ function pendingRecallCards(input) {
                 ? t('busy')
                 : `${t('count', { count: items.length })} · ${t('totalTokens', { tokens: totalTokens.toLocaleString('en-US') })}${deleted.length > 0 ? ` · ${t('deletedSection')} ${deleted.length}` : ''}`,
             ),
-            autoBrief === undefined
-              ? null
-              : h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dshmm-autoline',
-                  disabled: busy || autoBusy,
-                  title: t('autoToggleHint'),
-                  'aria-label': t('autoToggleHint'),
-                  onClick: toggleAuto,
-                },
-                autoBrief,
-              ),
-            deleted.length === 0
-              ? null
-              : h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dshmm-small',
-                  'data-action': 'undo-last',
-                  disabled: busy,
-                  onClick: runUndo,
-                },
-                t('undoLast'),
-              ),
+            h('button', {
+              type: 'button', className: 'dshmm-small', 'data-action': 'auto-settings',
+              'aria-expanded': autoOpen, onClick: () => {
+                if (!autoOpen) {
+                  void refreshCleanupState()
+                  if (listRef.current !== null) listRef.current.scrollTop = 0
+                }
+                setAutoOpen((value) => !value)
+              },
+            }, t('autoSettings'), auto === undefined ? null : ` · ${t(auto.effective === 'on' ? 'autoStateOn' : 'autoStateOff')}`),
             h(
               'span',
               { className: 'dshmm-footHint' },

@@ -216,7 +216,7 @@ const RAW_RESULT = (result) => ({ __rawResult: true, result })
  * Compile client.js, apply it to a fake context, open the overlay for the
  * session and mount the dialog. `options.respond(line, ctx)` may return a
  * command result; undefined falls back to a generic success for the two
- * read-only commands the dialog issues on open (auto brief / pins).
+ * read-only commands the dialog issues on open (ui-status / pins).
  */
 async function openPanel(events, options = {}) {
   const react = createReactHarness()
@@ -248,7 +248,9 @@ async function openPanel(events, options = {}) {
         }
       }
       if (!provided) {
-        if (line === '/ctxmgr auto brief') result = { kind: 'success', text: '自动清理已开启' }
+        if (line === '/ctxmgr ui-status') result = { kind: 'success', text: JSON.stringify({
+          sessionId, auto: { effective: 'on', visible: { keepRecentTurns: 1, minChars: 1000 } }, undo: { manual: [] },
+        }) }
         else if (line === '/ctxmgr pins') result = { kind: 'success', text: `pins:${foldPinsFromWindow(windowState).join(',')}` }
         else result = { kind: 'success', text: '' }
       }
@@ -322,6 +324,90 @@ async function openPanel(events, options = {}) {
 }
 
 // ---------------------------------------------------------------- fixtures
+
+test('auto settings separates read-only inspection, session switch, and a named restore', async () => {
+  let effective = 'on'
+  const panel = await openPanel([], { respond(line) {
+    if (line === '/ctxmgr ui-status') return { kind: 'success', text: JSON.stringify({
+      sessionId: 'session-1', undo: { manual: [] }, auto: {
+        effective, visible: { keepRecentTurns: 1, minChars: 1000 },
+        recentRestorable: { batchId: 'auto-full-id', count: 2 },
+        recent: [{ placeholderSeq: 9, originalTurn: 1, appliedTurn: 3, appliedStep: 1, tool: 'read' },
+          { placeholderSeq: 8, originalTurn: 1, appliedTurn: null, appliedStep: null, tool: 'grep' }],
+      },
+    }) }
+    if (line === '/ctxmgr auto preview') return { kind: 'success', text: 'preview-only' }
+    if (line === '/ctxmgr auto off') {
+      effective = 'off'
+      return { kind: 'success', text: 'Off' }
+    }
+    if (line === '/ctxmgr undo-batch auto-full-id') return { kind: 'success', text: 'Restore queued' }
+    return undefined
+  } })
+  const click = async (action) => {
+    await byAction(panel.view.get(), action)[0].props.onClick()
+    await tick()
+  }
+  await click('auto-settings')
+  assert.ok(panel.lines().every((line) => line === '/ctxmgr ui-status'))
+  assert.match(textOf(panel.view.get()), /autoAppliedAt.*autoAppliedUnknown/)
+  await click('auto-preview')
+  assert.match(textOf(panel.view.get()), /preview-only/)
+  await click('auto-switch')
+  assert.ok(panel.lines().includes('/ctxmgr auto off'))
+  assert.doesNotMatch(textOf(panel.view.get()), /preview-only/)
+  await click('auto-restore')
+  assert.deepEqual(panel.lines().filter((line) => line.includes('undo-batch')), ['/ctxmgr undo-batch auto-full-id'])
+})
+
+test('undo this cleanup uses the receipt batch even when a newer hand-made batch exists', async () => {
+  const planId = 'a'.repeat(32)
+  let applied = false
+  const panel = await openPanel([], { respond(line) {
+    if (line === '/ctxmgr ui-status') return { kind: 'success', text: JSON.stringify({
+      sessionId: 'session-1', auto: { effective: 'on' }, undo: { manual: applied ? [
+        { batchId: 'newer-id', op: 'delete', restorableCount: 1 },
+        { batchId: 'chosen-id', op: 'clean', restorableCount: 2 },
+      ] : [] },
+    }) }
+    if (line.endsWith('--dry-run')) return { kind: 'success', text: `Preview\nplan:${planId}` }
+    if (line.endsWith(`--expect ${planId}`)) {
+      applied = true
+      return { kind: 'success', text: 'Clean complete\nbatch:chosen-id' }
+    }
+    if (line === '/ctxmgr undo-batch chosen-id') return { kind: 'success', text: 'Undo queued' }
+    return undefined
+  } })
+  const click = async (action) => {
+    await byAction(panel.view.get(), action)[0].props.onClick()
+    await tick()
+  }
+  await click('clean-preview')
+  await click('clean-execute')
+  assert.match(textOf(panel.view.get()), /Clean complete/)
+  assert.doesNotMatch(textOf(panel.view.get()), /batch:chosen-id/)
+  await click('undo-this')
+  assert.deepEqual(panel.lines().filter((line) => line.includes('undo-batch')), ['/ctxmgr undo-batch chosen-id'])
+})
+
+test('opening auto settings ignores a stale status response and never turns it on or off', async () => {
+  let resolveOld
+  let reads = 0
+  const state = (effective) => ({ kind: 'success', text: JSON.stringify({
+    sessionId: 'session-1', auto: { effective }, undo: { manual: [] },
+  }) })
+  const panel = await openPanel([], { respond(line) {
+    if (line !== '/ctxmgr ui-status') return undefined
+    if (++reads === 1) return new Promise((resolve) => { resolveOld = resolve })
+    return state('off')
+  } })
+  await byAction(panel.view.get(), 'auto-settings')[0].props.onClick()
+  await tick()
+  resolveOld(state('on'))
+  await tick()
+  assert.equal(textOf(byAction(panel.view.get(), 'auto-switch')[0]), 'autoEnable')
+  assert.deepEqual(panel.lines(), ['/ctxmgr ui-status', '/ctxmgr ui-status'])
+})
 
 const textBlock = (text) => [{ type: 'text', text }]
 const ev = (seq, type, turn, data, extra = {}) => ({
@@ -711,7 +797,7 @@ test('panel: pinned rows are locked out of selection and deletion, and pin state
   expandCurrent(view)
   let tree = view.get()
   assert.ok(panel.lines().includes('/ctxmgr pins'), 'opening the panel reads back pins as a paging aid')
-  assert.ok(panel.lines().includes('/ctxmgr auto brief'))
+  assert.ok(panel.lines().includes('/ctxmgr ui-status'))
   const rowOf = (seq) => currentRows(view.get()).find((row) => row.props.key === seq)
 
   assert.equal(rowOf(2).props['data-pinned'], 'true')

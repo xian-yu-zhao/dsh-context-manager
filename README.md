@@ -10,9 +10,9 @@
 | Claude Code `/compact` | 把历史压成摘要 | 细节当场丢失，挑不出是哪一条 |
 | Cursor 的 Restore | 代码回到检查点 | 管的是文件，不是对话 |
 
-- 包名 `@xian-yu-zhao/dsh-context-manager` · Version: `2.0.0` · MIT
+- 包名 `@xian-yu-zhao/dsh-context-manager` · Version: `2.1.0` · MIT
 - Cordis bundle（Host + Web Client 两半），纯 JavaScript，**无需构建、无第三方依赖**
-- 声明兼容 DSH `0.2.1-rc.2` 及以上（1.12.0 曾在 `0.2.2-rc.5` 实测；2.0.0 已过本地自动化测试，并在 `0.3.0-rc.5` 本机界面实测通过）；全本地运行，不发网络请求、不上传数据
+- 声明兼容 DSH `0.2.1-rc.2` 及以上（2.0.0 已过本地自动化测试并在 `0.3.0-rc.5` 本机界面实测通过；2.1.0 已过自动化测试与 `0.3.0-rc.5` 界面验收）；全本地运行，不发网络请求、不上传数据
 
 ## 为什么需要它
 
@@ -24,9 +24,9 @@
 
 | 来源 | `target` 填什么 | 说明 |
 |------|----------------|------|
-| npm（推荐） | `@xian-yu-zhao/dsh-context-manager@2.0.0` | 省略版本号则安装 npm 的 `latest` |
+| npm（推荐） | `@xian-yu-zhao/dsh-context-manager@2.1.0` | 省略版本号则安装 npm 的 `latest` |
 | GitHub | `github:xian-yu-zhao/dsh-context-manager` | 安装仓库默认分支，版本可能与 npm 不同 |
-| 本地 tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-2.0.0.tgz` | 使用 `npm pack` 生成的包 |
+| 本地 tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-2.1.0.tgz` | 使用 `npm pack` 生成的包 |
 | 本地目录 | `link:C:\path\to\dsh-context-manager` | 适合开发；修改 Host 侧代码后需重新加载 |
 
 装完刷新页面（F5）或重启，会话标题栏右边就会出现列表图标。
@@ -35,7 +35,7 @@
 
 ## 环境要求
 
-- DSH `0.2.1-rc.2` 及以上，且需要一个运行中的会话；兼容沿革：1.12.0 曾在 `0.2.2-rc.5` 实测；2.0.0 在 `0.3.0-rc.5` 本机界面实测通过。
+- DSH `0.2.1-rc.2` 及以上，且需要一个运行中的会话；兼容沿革：1.12.0 曾在 `0.2.2-rc.5` 实测；2.0.0、2.1.0 在 `0.3.0-rc.5` 本机界面实测通过。
 - 局部压缩（`compact`）需要装一个已加载的压缩后端（例如 `dsh-compaction-basic`）；其余功能不依赖它。
 
 ## 它到底好在哪
@@ -83,13 +83,15 @@
 
 工具参数：`seqs`、`start` / `end`（`compact` 用）、`targetTokens`、`minCandidateTokens`（默认 `100`）、`protectRecent`（默认 `3`）、`dryRun`、`batchId`（`undo-batch` 支持前缀匹配）、`strategy`（`clean`）、`expect`（`clean`）、`mode`（`lighten`）。命令行 `--dry-run`（别名 `-d` / `dryrun` / `预览`）、`--min`、`--protect` 分别对应 `dryRun`、`minCandidateTokens`、`protectRecent`；`--expect <计划编号>` 取自 `--dry-run` 输出末尾的 `plan:...`，把执行固定到那次预览，预算、策略或上下文变化后会被拒绝并要求重新预览。模型也能调 `context_manager` 工具，旧 action 有 `list` / `list-turns` / `delete` / `delete-turns` / `restore` / `clean` / `compact` / `batches` / `undo-batch`，2.0 起 `recommend` / `pin` / `unpin` / `pins` / `lighten` 也有同名 action；工具描述写明**只在用户明确要求时使用**。
 
-**对话框**：点标题栏的列表图标就是「上下文管理」。里面有清理工作台（预算 + 策略，预览后按计划执行）、只读的规则建议、可搜索 / 按角色与工具过滤并按 token 排序的当前消息（可锁定 / 解锁、单条轻量化；**全选只选当前视图可见行**，已选但被过滤隐藏的行会提示「另有 N 条已选不在当前视图」并可一键「清除隐藏选择」）、轮次、待生效（只读）、已删除（逐条恢复、批次号、召回兜底），以及 footer 可点的灰字自动清理状态。**删除只改变之后的模型输入，不是安全擦除。**
+**对话框**：点标题栏的列表图标就是「上下文管理」。里面有清理工作台（预算 + 策略，预览后按计划执行）、只读的规则建议、可搜索 / 按角色与工具过滤并按 token 排序的当前消息（可锁定 / 解锁、单条轻量化；**全选只选当前视图可见行**，已选但被过滤隐藏的行会提示「另有 N 条已选不在当前视图」并可一键「清除隐藏选择」）、轮次、待生效（只读）、已删除（逐条恢复、批次号、召回兜底），以及底部的「自动清理」入口。**删除只改变之后的模型输入，不是安全擦除。**
 
 ## 自动清理（默认开，安静）
 
-**默认是开的。** 补丁里写 `autoPrune.enabled: false` 全局关闭，`/ctxmgr auto off` 或 `/autoprune_off` 只关当前会话。每次请求之前把 `keepRecentTurns: 1` 之外的旧工具结果**内容**换成紧凑可恢复的占位符——只改 `message.content`，`minChars: 1000`、错误与非文本结果、`skill/write/edit/task` 默认保留 / 跳过，已锁定的消息也会跳过。不弹卡不打扰：只有占位符本身、对话框 footer 一行可点的灰字状态，以及你自己敲的命令。
+**默认是开的。** 补丁里写 `autoPrune.enabled: false` 全局关闭，`/ctxmgr auto off` 或 `/autoprune_off` 只关当前会话。每次请求之前把 `keepRecentTurns: 1` 之外的旧工具结果**内容**换成紧凑可恢复的占位符——只改 `message.content`。默认只处理至少 1000 字的文本结果，跳过错误、非文本、`skill/write/edit/task` 和已锁定的消息。不弹卡、不发通知。
 
-命令：`/ctxmgr auto status | brief | preview | on | off | undo`；亦有 `/autoprune` 系列快捷指令。恢复过的结果不再被后台自动清理；一趟最多写 40 个占位符。支持配置表单的宿主可在插件设置中调整规则；默认值和补丁示例见[机制与细节](docs/DETAIL.zh.md)。
+在弹窗底部点「自动清理」查看当前会话的开关、预览和最近记录；查看不会切换开关。关闭只影响后续清理，找回已替换的结果要另行恢复。手动清理则可在结果区点「撤销本次」，或在「可撤销的手动批次」里选定一批。待执行的清理，须等它生效后才可撤销。
+
+命令：`/ctxmgr auto status | brief | preview | on | off | undo`；亦有 `/autoprune` 系列快捷指令。`status` 区分原结果轮次和实际清理的轮次／步骤；旧记录没有清理坐标时不推测。恢复过的结果不再被后台自动清理；一趟最多写 40 个占位符。支持配置表单的宿主可在插件设置中调整规则；默认值和补丁示例见[机制与细节](docs/DETAIL.zh.md)。
 
 ## 转录同步
 
@@ -118,6 +120,7 @@
 
 ## 更新日志
 
+- `2.1.0` —— **看得懂、撤得准**：面板「撤销本次」与手动批次撤销绑定完整批次号，不再误选更新的自动清理批次；自动清理增加独立详情入口（会话开关、只读预览、近期记录与指定批次恢复），并区分原结果轮次和实际清理轮次／步骤。清理窗口与默认值不变。
 - `2.0.0` —— **策略清理、只读建议、锁定与单条轻量化**：`clean --strategy space|balanced|cache`（默认 `space`；并行工具调用与结果成组、用户 / 最近 / 已锁定整组保护）；`/ctxmgr recommend` 只读建议；`pin` / `unpin` / `pins`；`lighten <seq> [metadata|head|edges]` 轻量化普通文本工具结果，可 `restore` / `undo-batch` 原位恢复。修复面板全选只作用于当前视图可见行。
 - `1.12.0` —— **静默自动清理（默认开）**：请求前把旧 `tool/result` 内容换成可恢复占位符，只改 `message.content`；默认 `enabled:true`、`keepRecentTurns:1`、`minChars:1000`，一趟最多 40 条。新增 `auto` / `auto-pin` / `auto-setting` 记录与 `/autoprune*` 快捷指令。
 - `1.11.0` —— **用户消息即时恢复 + 一批一卡**：`user/message` 恢复当场原位落地；同批次墓碑折叠成一张可展开、可一键恢复的卡（`restorableSeqs` / `partial`）。

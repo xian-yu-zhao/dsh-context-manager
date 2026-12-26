@@ -47,6 +47,8 @@ import {
   formatCleanupPlan,
   formatCleanupRecommendations,
   isAutoPlaceholder,
+  latestRestorableAutoBatch,
+  manualUndoCandidates,
   matchUndoBatches,
   foldSurface,
   formatList,
@@ -167,6 +169,9 @@ function autoRecordsOf(session) {
       callId: typeof data.callId === 'string' ? data.callId : '',
       tool: typeof data.tool === 'string' ? data.tool : 'tool',
       turn: Number.isSafeInteger(data.turn) ? data.turn : -1,
+      originalTurn: Number.isSafeInteger(data.turn) ? data.turn : null,
+      appliedTurn: Number.isSafeInteger(data.appliedTurn) ? data.appliedTurn : null,
+      appliedStep: Number.isSafeInteger(data.appliedStep) ? data.appliedStep : null,
       charsBefore: Number.isSafeInteger(data.charsBefore) ? data.charsBefore : 0,
       tokensBefore: Number.isSafeInteger(data.tokensBefore) ? data.tokensBefore : 0,
       tokensAfter: Number.isSafeInteger(data.tokensAfter) ? data.tokensAfter : 0,
@@ -524,7 +529,19 @@ function appendBatchLedger(session, entry) {
     estimatedFreedTokens: Number.isSafeInteger(entry.estimatedFreedTokens) ? entry.estimatedFreedTokens : 0,
     result: entry.result,
     ...typeof entry.reason === 'string' && entry.reason.length > 0 ? { reason: entry.reason.slice(0, 300) } : {},
+    // Coordinates where an automatic replacement actually landed. Older
+    // records lack these fields and stay unknown instead of inheriting the
+    // original result's turn by guesswork.
+    ...Number.isSafeInteger(entry.appliedTurn) ? { appliedTurn: entry.appliedTurn } : {},
+    ...Number.isSafeInteger(entry.appliedStep) ? { appliedStep: entry.appliedStep } : {},
   })
+}
+
+/** Stable final line a UI can parse to undo exactly the batch just performed. */
+function withBatchMarker(text, batchId) {
+  return typeof text === 'string' && typeof batchId === 'string' && batchId.length > 0
+    ? `${text}\nbatch:${batchId}`
+    : text
 }
 
 /**
@@ -563,6 +580,8 @@ function batchesFromLog(ctx, session) {
       estimatedFreedTokens: Number.isSafeInteger(data.estimatedFreedTokens) ? data.estimatedFreedTokens : 0,
       result: typeof data.result === 'string' ? data.result : 'applied',
       reason: typeof data.reason === 'string' ? data.reason : undefined,
+      appliedTurn: Number.isSafeInteger(data.appliedTurn) ? data.appliedTurn : null,
+      appliedStep: Number.isSafeInteger(data.appliedStep) ? data.appliedStep : null,
     })
   }
   // The log is append-only, so a scan that suddenly yields fewer records than an
@@ -700,8 +719,15 @@ async function undoBatch(ctx, agent, batchId) {
     grouped.delete(entry.batchId)
     grouped.set(entry.batchId, { ...entry, tombstoneSeqs: [...new Set([...(prior?.tombstoneSeqs ?? []), ...entry.tombstoneSeqs])] })
   }
-  const matches = matchUndoBatches([...grouped.values()], batchId)
   const isNamed = typeof batchId === 'string' && batchId.length > 0
+  // A named id is authoritative. If that exact id is already undone/skipped,
+  // never let its text fall through as a prefix of some older, longer id.
+  const exactKnown = isNamed && batches.some((entry) => (
+    entry !== null && typeof entry === 'object' && entry.batchId === batchId
+  ))
+  const matches = exactKnown
+    ? [...grouped.values()].filter((entry) => entry.batchId === batchId)
+    : matchUndoBatches([...grouped.values()], batchId)
   if (isNamed && matches.length > 1 && !matches.some((entry) => entry.batchId === batchId)) {
     throw new Error(`批次前缀有歧义（匹配 ${matches.length} 条），请给更长的前缀或完整 batchId（/ctxmgr batches 查看台账）。`)
   }
@@ -721,8 +747,10 @@ async function undoBatch(ctx, agent, batchId) {
         ?? stillOnSurface.find((entry) => entry.batchId.startsWith(batchId))
       : stillOnSurface[stillOnSurface.length - 1]
   if (target === undefined) {
-    throw new Error(typeof batchId === 'string' && batchId.length > 0
-      ? '找不到该批次记录（/ctxmgr batches 查看台账）。'
+    throw new Error(isNamed
+      ? exactKnown
+        ? '该批次已没有仍可恢复的删除记录（可能已撤销、已恢复，或本身未生效）。'
+        : '找不到该批次记录（/ctxmgr batches 查看台账）。'
       : '还没有可撤销的批次记录（台账为空、这些批次都已撤销，或只有恢复类操作）。')
   }
   return restoreBatchTarget(ctx, agent, session, target)
@@ -762,14 +790,7 @@ async function restoreBatchTarget(ctx, agent, session, target) {
 async function undoAutoBatch(ctx, agent) {
   const session = liveSession(ctx, agent)
   const batches = batchesFromLog(ctx, session)
-  const undoneIds = new Set(batches
-    .filter((entry) => entry.op === 'undo' && typeof entry.reason === 'string')
-    .map((entry) => entry.reason))
-  const target = [...batches].reverse().find((entry) => entry.op === 'auto-prune'
-    && typeof entry.batchId === 'string'
-    && !undoneIds.has(entry.batchId)
-    && Array.isArray(entry.tombstoneSeqs)
-    && entry.tombstoneSeqs.some((seq) => session.surface.nodes.includes(seq)))
+  const target = latestRestorableAutoBatch(batches, session.surface.nodes)
   if (target === undefined) throw new Error('还没有可撤销的自动清理批次（或最近一批已恢复）。')
   return restoreBatchTarget(ctx, agent, session, target)
 }
@@ -982,7 +1003,7 @@ function autoPrunePass(ctx, agent, session, turn, step) {
       try {
         const original = bySeq.get(candidate.seq)
         if (original === undefined || original.type !== 'tool/result') continue
-        const placeholderSeq = replaceToolResult(session, original, candidate, batchId)
+        const placeholderSeq = replaceToolResult(session, original, candidate, batchId, turn, step)
         placeholderSeqs.push(placeholderSeq)
         originalSeqs.push(candidate.seq)
         freedTokens += candidate.freedTokens
@@ -999,6 +1020,8 @@ function autoPrunePass(ctx, agent, session, turn, step) {
       count: placeholderSeqs.length,
       estimatedFreedTokens: freedTokens,
       result: 'applied',
+      appliedTurn: turn,
+      appliedStep: step,
     })
     ctx.logger?.info?.(`context-manager: auto-pruned ${placeholderSeqs.length} tool result(s) from older turns, ≈${freedTokens} tok (turn ${turn})`)
   } catch (error) {
@@ -1006,7 +1029,7 @@ function autoPrunePass(ctx, agent, session, turn, step) {
   }
 }
 
-function replaceToolResult(session, original, candidate, batchId) {
+function replaceToolResult(session, original, candidate, batchId, appliedTurn = undefined, appliedStep = undefined) {
   // Host accepts same-kind tool rewrites only when message.content changes.
   const data = original.data
   const replacement = session.append('tool/result', {
@@ -1022,6 +1045,8 @@ function replaceToolResult(session, original, candidate, batchId) {
     turn: candidate.turn, charsBefore: candidate.charsBefore, tokensBefore: candidate.tokensBefore,
     tokensAfter: candidate.tokensAfter, freedTokens: candidate.freedTokens, batchId,
     ...candidate.mode === undefined ? {} : { mode: candidate.mode },
+    ...Number.isSafeInteger(appliedTurn) ? { appliedTurn } : {},
+    ...Number.isSafeInteger(appliedStep) ? { appliedStep } : {},
   })
   return placeholderSeq
 }
@@ -1066,7 +1091,7 @@ function applyLighten(session, seq, mode, batchId) {
   const placeholderSeq = replaceToolResult(session, original, candidate, batchId)
   appendBatchLedger(session, { batchId, op: 'lighten', seqs: [seq], tombstoneSeqs: [placeholderSeq],
     count: 1, estimatedFreedTokens: candidate.freedTokens, result: 'applied' })
-  return { text: `已轻量化 #${seq}，估算释放 ${candidate.freedTokens} tokens。可用 /ctxmgr restore ${placeholderSeq} 或 /ctxmgr undo-batch ${batchId.slice(0, 8)} 原位恢复。` }
+  return { text: withBatchMarker(`已轻量化 #${seq}，估算释放 ${candidate.freedTokens} tokens。可用 /ctxmgr restore ${placeholderSeq} 或 /ctxmgr undo-batch ${batchId} 原位恢复。`, batchId) }
 }
 
 function lightenMessage(ctx, agent, seq, mode = 'metadata') {
@@ -1081,7 +1106,7 @@ function lightenMessage(ctx, agent, seq, mode = 'metadata') {
   }
   if (!ensureAgentListener(ctx, agent)) throw new Error('当前会话无法排队，请重试。')
   appendPending(session, 'lighten', seq, batchId, { mode })
-  return { text: `已排队轻量化 #${seq}，将在下一次请求前尝试执行。原始结果保留。` }
+  return { text: withBatchMarker(`已排队轻量化 #${seq}，将在下一次请求前尝试执行。原始结果保留。`, batchId) }
 }
 
 /** Snapshot the auto-prune state for status / brief output. */
@@ -1098,6 +1123,60 @@ function autoStatusInfo(ctx, session) {
     freedTokens: records.reduce((sum, entry) => sum + entry.freedTokens, 0),
     pins: autoPinnedCallIds(session).size,
     recent: records,
+  }
+}
+
+/**
+ * Structured state for the management dialog. It is deliberately read-only:
+ * every value is derived from the session log, config and live surface, so a
+ * client never has to infer a batch id or guess a missing historical turn.
+ */
+function uiStatusInfo(ctx, session) {
+  const base = autoConfigOf(ctx)
+  const info = autoStatusInfo(ctx, session)
+  const override = autoSessionOverride(session)
+  const live = session.surface.nodes
+  const liveSet = live instanceof Set ? live : new Set(live)
+  const batches = batchesFromLog(ctx, session)
+  const recent = info.recent.slice(-8).reverse().map((entry) => ({
+    placeholderSeq: entry.placeholderSeq,
+    originalTurn: Number.isSafeInteger(entry.originalTurn)
+      ? entry.originalTurn
+      : Number.isSafeInteger(entry.turn) && entry.turn >= 0 ? entry.turn : null,
+    appliedTurn: Number.isSafeInteger(entry.appliedTurn) ? entry.appliedTurn : null,
+    appliedStep: Number.isSafeInteger(entry.appliedStep) ? entry.appliedStep : null,
+    tool: entry.tool,
+    charsBefore: entry.charsBefore,
+    freedTokens: entry.freedTokens,
+    batchId: typeof entry.batchId === 'string' ? entry.batchId : null,
+    restorable: liveSet.has(entry.placeholderSeq),
+  }))
+  const restorable = latestRestorableAutoBatch(batches, liveSet)
+  return {
+    sessionId: session.id,
+    auto: {
+      effective: info.enabled ? 'on' : 'off',
+      on: info.enabled,
+      off: !info.enabled,
+      source: override === undefined ? 'config' : 'session',
+      override: override !== undefined,
+      visible: {
+        ...base,
+        enabled: info.enabled,
+        excludedTools: Array.isArray(base.excludedTools) ? [...base.excludedTools] : [],
+      },
+      ruleSummary: autoRuleSummary({ ...base, enabled: info.enabled }),
+      count: info.count,
+      freedTokens: info.freedTokens,
+      pins: info.pins,
+      recent,
+      recentRestorable: restorable === undefined
+        ? { batchId: null, count: 0, restorableSeqs: [] }
+        : { batchId: restorable.batchId, count: restorable.count, restorableSeqs: [...restorable.restorableSeqs] },
+    },
+    undo: {
+      manual: manualUndoCandidates(batches, liveSet),
+    },
   }
 }
 
@@ -1287,7 +1366,7 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
       result: 'applied',
     })
     return {
-      text: `已从模型上下文删除 ${count} 条消息，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。批次 ${batchId.slice(0, 8)}，可用 /ctxmgr undo-batch 撤销。`,
+      text: withBatchMarker(`已从模型上下文删除 ${count} 条消息，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。批次 ${batchId.slice(0, 8)}，可用 /ctxmgr undo-batch ${batchId} 撤销。`, batchId),
       count,
       estimatedFreedTokens,
       batchId,
@@ -1317,7 +1396,7 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
   return {
     text: added === 0
       ? '选中的目标已在删除队列中，没有重复入队。'
-      : `已排队 ${added} 个目标，涉及 ${enqueued.size} 条消息，估算最多释放 ${queuedTokens.toLocaleString('en-US')} tokens。将在下一次请求前校验并尝试移除；原始日志保留。批次 ${batchId.slice(0, 8)}，生效后可用 /ctxmgr undo-batch 撤销。${added < targets.length ? `另有 ${targets.length - added} 个目标已排队。` : ''}`,
+      : withBatchMarker(`已排队 ${added} 个目标，涉及 ${enqueued.size} 条消息，估算最多释放 ${queuedTokens.toLocaleString('en-US')} tokens。将在下一次请求前校验并尝试移除；原始日志保留。批次 ${batchId.slice(0, 8)}，生效后可用 /ctxmgr undo-batch ${batchId} 撤销。${added < targets.length ? `另有 ${targets.length - added} 个目标已排队。` : ''}`, batchId),
     count: enqueued.size,
     estimatedFreedTokens: queuedTokens,
     batchId,
@@ -1569,7 +1648,7 @@ async function deleteTurns(ctx, agent, turnNums, options = {}) {
       result: 'applied',
     })
     return {
-      text: `已从模型上下文删除 ${turns} 轮对话（共 ${messages} 条消息，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens；会话日志与聊天记录仍保留）。批次 ${batchId.slice(0, 8)}，可用 /ctxmgr undo-batch 撤销。`,
+      text: withBatchMarker(`已从模型上下文删除 ${turns} 轮对话（共 ${messages} 条消息，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens；会话日志与聊天记录仍保留）。批次 ${batchId.slice(0, 8)}，可用 /ctxmgr undo-batch ${batchId} 撤销。`, batchId),
       turns,
       messages,
       estimatedFreedTokens,
@@ -1594,7 +1673,7 @@ async function deleteTurns(ctx, agent, turnNums, options = {}) {
   return {
     text: added === 0
       ? '选中的轮已在删除队列中，将在下一次请求开始时生效。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。'
-      : `已加入删除队列：${added} 轮对话将在下一次请求开始时从模型上下文移除，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。`,
+      : withBatchMarker(`已加入删除队列：${added} 轮对话将在下一次请求开始时从模型上下文移除，估算释放约 ${estimatedFreedTokens.toLocaleString('en-US')} tokens（会话日志与聊天记录仍保留）。说明：DSH 要求删除记录写在回合步骤内，当前会话没有可安全写入的步骤（会话空闲，或目标含进行中的步骤），所以删除记录在下一回合开始时写入；弹窗「待生效」区与转录「已排队」卡现在就能看到，写入后即成为可恢复记录。`, batchId),
     turns: added,
     estimatedFreedTokens,
     batchId,
@@ -1806,6 +1885,9 @@ function parseCommand(rawInput) {
   const head = parts[0].toLowerCase()
   if (head === 'list' || head === 'ls') return { op: 'list' }
   if (head === 'turns' || head === 'list-turns' || head === 'ls-turns') return { op: 'list-turns' }
+  if (head === 'ui-status' || head === 'uistatus') {
+    return parts.length === 1 ? { op: 'ui-status' } : { op: 'invalid', reason: 'ui-status 不接受参数。' }
+  }
   if (head === 'auto') {
     const rest = text.slice(head.length).trim().toLowerCase()
     if (rest === '' || rest === 'status') return { op: 'auto-status' }
@@ -1945,13 +2027,16 @@ export function apply(ctx, config) {
   const command = ctx.commands.register({
     name: 'ctxmgr',
     description: '列出、批量删除或恢复当前会话中的单条消息，并按轮删除整轮对话，支持按 token 预算自动清理、可选的后台自动清理旧工具结果（仅移出/恢复/占位模型上下文，保留原始日志）。',
-    input: { hint: 'list | turns | delete <序号,...> | deleteturn <轮号,...> | clean <目标tokens> [--dry-run] [--strategy space|balanced|cache] | recommend | pin <序号,...> | unpin <序号,...> | pins | lighten <序号> [metadata|head|edges] | compact <起序号> <止序号> | batches | undo-batch [batchId] | restore <记录序号,...> | auto [status|preview|on|off|undo]' },
+    input: { hint: 'list | turns | delete <序号,...> | deleteturn <轮号,...> | clean <目标tokens> [--dry-run] [--strategy space|balanced|cache] | recommend | pin <序号,...> | unpin <序号,...> | pins | lighten <序号> [metadata|head|edges] | compact <起序号> <止序号> | batches | undo-batch [batchId] | restore <记录序号,...> | auto [status|preview|on|off|undo] | ui-status' },
     recordInput: false,
     async handler(invocation) {
       try {
         const parsed = parseCommand(invocation.rawInput)
         if (typeof parsed.op === 'string' && parsed.op.startsWith('auto-')) {
           return runAutoSubcommand(ctx, invocation.agent, parsed)
+        }
+        if (parsed.op === 'ui-status') {
+          return { kind: 'success', text: JSON.stringify(uiStatusInfo(ctx, liveSession(ctx, invocation.agent))) }
         }
         if (parsed.op === 'list') {
           const result = await listMessages(ctx, invocation.agent)

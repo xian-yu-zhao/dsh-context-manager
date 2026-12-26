@@ -121,8 +121,8 @@
 - 恢复：`planRestore` 要求占位符前缀与对应 `auto` 记录同时命中（真实结果里恰好带该前缀不会被误判为占位符），读取原始 `tool/result` 事件并用原 content 重放（同样只改 `message.content`），随后追加 `plugin:context-manager/auto-pin`（按 `callId`），之后各轮自动清理都会跳过它。`/ctxmgr auto undo` 恢复最近一批仍有存活占位符的自动批次，自动跳过已离表的记录；直接 `restore` 单条也写 pin。
 - 会话开关：`/ctxmgr auto on|off|toggle` 写会话级 `plugin:context-manager/auto-setting` 记录（不需要开放 step），覆盖插件默认配置。支持原生配置表单的宿主可在插件设置调整 `autoPrune`，保存后不重启插件；非法补丁值会被宿主拒绝，旧版中不规范的数值或布尔值需先修正。无原生配置时仍从补丁读取，非法值按旧逻辑告警并回退默认。
 - 上限与失败处理：单次 pass 最多写 40 条占位符（`AUTO_MAX_PER_PASS`），老会话首次开启分摊到后续请求，不会一次写爆单个请求；单条失败或整轮失败都只记日志并跳过，不会抛进请求路径。
-- 展示克制：不新增转录卡片 / 角标 / 红点 / toast / 系统提示，也不让自动清理条目进入弹窗「已删除」列表或 `deletedFromSurface`；聊天转录只自然显示简短占位符。弹窗 footer 只有一行低对比度可点击状态（`自动清理：开 · 留 1 轮 · ≥1000 字 · 已清 N 条 ≈X tok`，点一下切当前会话开关）。恢复自动清理条目时，在既有恢复回复之外不弹额外提醒（`auto status` 会显示「已固定跳过 N 条」）。
-- 状态与预览：`/ctxmgr auto status` 显示规则、已清条数、估算节省、最近 5 条占位符 seq / 工具 / 大小、固定跳过数；`brief` 单行状态；`preview` 与实际执行共用 `planAutoPrune`，不改动任何内容。
+- 展示克制：不新增转录卡片、红点或通知；聊天里的简短占位保持不变。弹窗底部的「自动清理」只展开详情，详情里才提供独立的会话开关、只读预览和指定批次恢复。手动批次的撤销不与自动清理混用。
+- 状态与预览：`/ctxmgr auto status` 和面板区分原结果所属轮与实际执行轮／步骤；没有坐标的旧记录明确显示未记录。`brief` 仍提供单行状态；`preview` 与实际执行共用 `planAutoPrune`，不改动任何内容。
 - 命令：`/ctxmgr auto status | brief | preview | on | off | undo`（另有 `toggle`）。DSH 的命令注册表是扁平的（一个注册名一条，子命令只是 `rawInput`，无参数补全），所以常用动作另有顶层快捷指令：`/autoprune`（不带参数看状态，或带 `status | preview | on | off | undo`）、`/autoprune_on`、`/autoprune_off`、`/autoprune_preview`、`/autoprune_undo`。`context_manager` 模型工具不暴露 auto。
 - 默认值依据（本机 216 份 DSH v4 会话日志，84,725 个事件、12,787 条工具结果）：工具结果占表面文本的 55.7%；1000 字以下的结果占调用次数的 63%，却只占工具结果字符的 6.4%，而 1000 字以上的占调用次数 37%、占字符 93.6%；光 `read` 一个工具就吃掉 44.8% 的字符。日志里工具结果本身不带 `toolName`，所以工具名是用 `toolCallId` 跟 `tool/call` 关联出来的；`skill` 默认排除，因为它返回的是指令而不是数据，清掉会出问题。策略模拟（真实 `usage.totalTokens` 校准）：`keep=1 / minChars=1000` 在多轮会话中约省 22.4% prompt token、清理 1859 条。
 
@@ -152,11 +152,11 @@
 
 ## 安装、迁移与兼容
 
-- 推荐从 npm 安装 `@xian-yu-zhao/dsh-context-manager@2.0.0`；省略版本号则使用 `latest`。也可以从 GitHub 默认分支安装（可能与 npm 不同版本）、用 `file:` 安装 `npm pack` 打出的 tgz，或用 `link:` 链接开发目录。选择一种来源即可。
+- 推荐从 npm 安装 `@xian-yu-zhao/dsh-context-manager@2.1.0`；省略版本号则使用 `latest`。也可以从 GitHub 默认分支安装（可能与 npm 不同版本）、用 `file:` 安装 `npm pack` 打出的 tgz，或用 `link:` 链接开发目录。选择一种来源即可。
 - 装完刷新页面（F5）或重启，会话标题栏右边就会出现列表图标。
 - 迁移：从旧包迁过来（`dsh-message-manager` 1.5.0，或不带作用域的 `dsh-context-manager` ≤1.7.4）先卸再装：`plugin_manager remove_bundle target=dsh-message-manager` → `plugin_manager remove_bundle target=dsh-context-manager` → `plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@<version>`。
 - bundle id 仍是 `include:context-manager`，日志格式没动，所以旧墓碑（`kind: message-manager`）和排队记录（`plugin:message-manager/pending` / `ack`）照常识别，不需要清理任何日志文件。不带作用域的那个包已经在 npm 上标记废弃，`@xian-yu-zhao/` 这条线才是正式发布线（npm 不允许覆盖已发布版本，所以修 bug 一律换新版本号）。
-- 环境要求：DSH `0.2.1-rc.2` 及以上（兼容沿革：1.12.0 曾在 `0.2.2-rc.5` 实测；当前本机运行 `0.3.0-rc.5`；2.0.0 已过本地自动化测试，尚未做 UI 实机验收），且需要一个运行中的会话；局部压缩（`compact`）需要装一个已加载的压缩后端（例如 `dsh-compaction-basic`），其余功能不依赖它；全本地运行，不发网络请求，不上传任何数据。
+- 环境要求：DSH `0.2.1-rc.2` 及以上（兼容沿革：1.12.0 曾在 `0.2.2-rc.5` 实测；当前本机运行 `0.3.0-rc.5`；2.0.0、2.1.0 已过本地自动化测试并在 `0.3.0-rc.5` 完成 UI 实机验收），且需要一个运行中的会话；局部压缩（`compact`）需要装一个已加载的压缩后端（例如 `dsh-compaction-basic`），其余功能不依赖它；全本地运行，不发网络请求，不上传任何数据。
 - 关闭插件后标题栏入口、`/ctxmgr` 与工具消失，但已写入的删除记录保留。
 
 ## 其他行为限制

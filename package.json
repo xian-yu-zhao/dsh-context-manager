@@ -1,6 +1,6 @@
 {
   "name": "@xian-yu-zhao/dsh-context-manager",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "description": "DSH 长会话上下文管理：预览清理范围，锁定重要消息，轻量化旧工具结果，保留原始日志与恢复能力。",
   "license": "MIT",

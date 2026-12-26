@@ -85,11 +85,11 @@ The model may call `context_manager`; `action` ∈ `list` / `list-turns` / `dele
 
 Tool parameters: `seqs`, `start` / `end` (`compact`), `targetTokens`, `minCandidateTokens` (default `100`), `protectRecent` (default `3`), `dryRun` (`clean`: preview only), `batchId` (prefix match for `undo-batch`). `--dry-run` (aliases `-d` / `dryrun` / `预览`), `--min` and `--protect` map to `dryRun`, `minCandidateTokens` and `protectRecent`.
 
-**Dialog**: title-bar list icon → **Context manager**. Sections: budget + token clean (with a **预览 / Preview** button that runs the same dry run), turns, current messages (filter by role affects display only; user rows are **protected**), pending (read-only 「待生效（下一回合）」), deleted (restore per record, batch id, recall fallback), plus one muted clickable auto-prune status line in the footer. Deletion affects **later model requests** only.
+**Dialog**: title-bar list icon → **Context manager**. Preview and run a cleanup, review current or pending changes, and restore deleted items. Use **Undo this change** for the batch just applied, or pick a specific batch under **Undoable manual batches**. A pending cleanup must apply before it can be undone. Deletion affects **later model requests** only.
 
 ## Auto-prune (quiet, on by default)
 
-**On by default.** Disable globally with `autoPrune.enabled: false` in the patch, or per session with `/ctxmgr auto off` / `/autoprune_off`. Before each request (inside the open step, after queued restores) it replaces older turns' `tool/result` **contents** with a compact placeholder — only `message.content` changes, so tool-call pairing, metadata and the append-only original stay intact. Nothing is shown automatically: only the short placeholder, one muted clickable line in the dialog footer (`自动清理：开 · 留 1 轮 · ≥1000 字 …`; click toggles the session override) and the on-demand commands.
+**On by default.** Disable globally with `autoPrune.enabled: false` in the patch, or per session with `/ctxmgr auto off` / `/autoprune_off`. Open **Auto-prune** in the dialog to see the session setting, preview the next turn, or restore the displayed batch. Viewing the panel does not toggle the setting; turning it off does not restore old results. Auto-prune changes only `message.content`, so tool-call pairing, metadata, and the append-only original stay intact. The panel and `auto status` show the source turn separately from the turn and step in which pruning actually occurred; legacy records without these coordinates are marked accordingly.
 
 ```yaml
 # profile cordis.patch.yml
