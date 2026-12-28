@@ -1500,11 +1500,13 @@ export function pickUndoBatch(batches, batchId = undefined) {
 /**
  * Manual batches that can still be undone right now, newest first.
  *
- * A batch is only listed when it actually landed (at least one `applied`
- * ledger row), has not been undone (no `undo` row names it), and still owns a
- * live deletion record. This deliberately drops:
+ * A batch is listed when it actually landed (at least one `applied` ledger row)
+ * and still owns at least one active deletion record in `liveSeqs` (callers pass
+ * `activeTombstoneSeqSet` so restored copies that leave an invisible tombstone
+ * behind are excluded) that is not already queued in `pendingRestoreSeqs`.
+ * This deliberately drops:
  * - pending/queued work: it has no applied tombstone to restore yet;
- * - already undone batches: an undo reason or an empty live set proves it;
+ * - tombstones already queued for restore (no duplicate undo while in flight);
  * - absorbed targets: a later skipped row in the same batch contributes no
  *   deletion record, so it can never inflate the count;
  * - background auto-prune batches: they have their own `auto undo` entry.
@@ -1515,19 +1517,45 @@ export function pickUndoBatch(batches, batchId = undefined) {
  * @param batches - ledger entries from the Host, in log order.
  * @param liveSeqs - current surface nodes (array or Set).
  */
-export function manualUndoCandidates(batches, liveSeqs = []) {
-  if (!Array.isArray(batches)) return []
-  const live = liveSeqs instanceof Set ? liveSeqs : new Set(Array.isArray(liveSeqs) ? liveSeqs : [])
-  const undoneIds = new Set()
-  for (const entry of batches) {
-    if (entry !== null && typeof entry === 'object'
-      && entry.op === 'undo' && typeof entry.reason === 'string') undoneIds.add(entry.reason)
+/**
+ * Build a Set of surface sequences from array/Set input.
+ */
+function toSeqSet(value) {
+  if (value instanceof Set) return new Set(value)
+  return new Set(Array.isArray(value) ? value : [])
+}
+
+/**
+ * Whether a batch has deletion tombstones that are still on the surface AND not
+ * already covered by an unacknowledged restore in the durable queue.
+ *
+ * An `op: 'undo'` ledger record alone never hides a batch: undo for assistant or
+ * tool groups is written when queued, and if that restore later fails (or only
+ * partially lands), the surviving tombstones must stay undoable.
+ */
+function remainingUndoableTombstones(entries, liveSet, pendingRestoreSet) {
+  const restorableSeqs = []
+  const seen = new Set()
+  const applied = entries.filter((entry) => entry.result === 'applied')
+  for (const row of applied) {
+    for (const seq of Array.isArray(row.tombstoneSeqs) ? row.tombstoneSeqs : []) {
+      if (!Number.isSafeInteger(seq) || !liveSet.has(seq) || pendingRestoreSet.has(seq) || seen.has(seq)) continue
+      seen.add(seq)
+      restorableSeqs.push(seq)
+    }
   }
+  return { applied, restorableSeqs }
+}
+
+export function manualUndoCandidates(batches, liveSeqs = [], pendingRestoreSeqs = []) {
+  if (!Array.isArray(batches)) return []
+  const live = toSeqSet(liveSeqs)
+  const pendingRestore = toSeqSet(pendingRestoreSeqs)
   const groups = new Map()
   for (const entry of batches) {
     if (entry === null || typeof entry !== 'object' || typeof entry.batchId !== 'string'
       || entry.batchId.length === 0) continue
-    if (entry.op === 'auto-prune' || entry.op === 'undo' || undoneIds.has(entry.batchId)) continue
+    if (entry.op === 'auto-prune' || entry.op === 'undo') continue
     let group = groups.get(entry.batchId)
     if (group === undefined) {
       group = []
@@ -1537,17 +1565,10 @@ export function manualUndoCandidates(batches, liveSeqs = []) {
   }
   const candidates = []
   for (const [batchId, entries] of groups) {
-    const applied = entries.filter((entry) => entry.result === 'applied')
+    const { applied, restorableSeqs } = remainingUndoableTombstones(entries, live, pendingRestore)
     if (applied.length === 0) continue
-    const restorableSeqs = []
-    const seen = new Set()
     let count = 0
     for (const row of applied) {
-      for (const seq of Array.isArray(row.tombstoneSeqs) ? row.tombstoneSeqs : []) {
-        if (!Number.isSafeInteger(seq) || !live.has(seq) || seen.has(seq)) continue
-        seen.add(seq)
-        restorableSeqs.push(seq)
-      }
       if (Number.isSafeInteger(row.count) && row.count > 0) count += row.count
       else if (Array.isArray(row.seqs)) count += row.seqs.length
     }
@@ -1576,19 +1597,14 @@ export function manualUndoCandidates(batches, liveSeqs = []) {
  * @param batches - ledger entries from the Host, in log order.
  * @param liveSeqs - current surface nodes (array or Set).
  */
-export function latestRestorableAutoBatch(batches, liveSeqs = []) {
+export function latestRestorableAutoBatch(batches, liveSeqs = [], pendingRestoreSeqs = []) {
   if (!Array.isArray(batches)) return undefined
-  const live = liveSeqs instanceof Set ? liveSeqs : new Set(Array.isArray(liveSeqs) ? liveSeqs : [])
-  const undoneIds = new Set()
-  for (const entry of batches) {
-    if (entry !== null && typeof entry === 'object'
-      && entry.op === 'undo' && typeof entry.reason === 'string') undoneIds.add(entry.reason)
-  }
+  const live = toSeqSet(liveSeqs)
+  const pendingRestore = toSeqSet(pendingRestoreSeqs)
   const groups = new Map()
   for (const entry of batches) {
     if (entry === null || typeof entry !== 'object' || entry.op !== 'auto-prune'
-      || typeof entry.batchId !== 'string' || entry.batchId.length === 0
-      || undoneIds.has(entry.batchId)) continue
+      || typeof entry.batchId !== 'string' || entry.batchId.length === 0) continue
     let group = groups.get(entry.batchId)
     if (group === undefined) {
       group = []
@@ -1598,15 +1614,7 @@ export function latestRestorableAutoBatch(batches, liveSeqs = []) {
   }
   let best
   for (const [batchId, entries] of groups) {
-    const restorableSeqs = []
-    const seen = new Set()
-    for (const row of entries) {
-      for (const seq of Array.isArray(row.tombstoneSeqs) ? row.tombstoneSeqs : []) {
-        if (!Number.isSafeInteger(seq) || !live.has(seq) || seen.has(seq)) continue
-        seen.add(seq)
-        restorableSeqs.push(seq)
-      }
-    }
+    const { restorableSeqs } = remainingUndoableTombstones(entries, live, pendingRestore)
     if (restorableSeqs.length === 0) continue
     const last = entries[entries.length - 1]
     const recordSeq = Number.isSafeInteger(last.recordSeq) ? last.recordSeq : -1
@@ -1766,6 +1774,14 @@ export const AUTO_PRUNE_DEFAULTS = Object.freeze({
   placeholderPreviewChars: 80,
 })
 
+/** Inclusive range for keepRecentTurns, shared by config schema, core and session overrides. */
+export const AUTO_KEEP_TURNS_LIMIT = Object.freeze({ min: 0, max: 50 })
+
+/** Whether a value is a valid integer for keepRecentTurns. */
+export function isValidKeepRecentTurns(value) {
+  return Number.isSafeInteger(value) && value >= AUTO_KEEP_TURNS_LIMIT.min && value <= AUTO_KEEP_TURNS_LIMIT.max
+}
+
 /**
  * Normalize the `autoPrune` patch config into a complete, validated object.
  * Invalid values fall back to the defaults and are reported once through the
@@ -1802,7 +1818,7 @@ export function autoPruneConfig(patchConfig, logger = undefined) {
   }
   return {
     enabled: bool('enabled', AUTO_PRUNE_DEFAULTS.enabled),
-    keepRecentTurns: int('keepRecentTurns', AUTO_PRUNE_DEFAULTS.keepRecentTurns, 0, 50),
+    keepRecentTurns: int('keepRecentTurns', AUTO_PRUNE_DEFAULTS.keepRecentTurns, AUTO_KEEP_TURNS_LIMIT.min, AUTO_KEEP_TURNS_LIMIT.max),
     minChars: int('minChars', AUTO_PRUNE_DEFAULTS.minChars, 1, 10_000_000),
     preserveErrors: bool('preserveErrors', AUTO_PRUNE_DEFAULTS.preserveErrors),
     preserveNonText: bool('preserveNonText', AUTO_PRUNE_DEFAULTS.preserveNonText),
@@ -1890,23 +1906,49 @@ function codePointLength(text) {
 /**
  * Plan one auto-prune pass against the current surface.
  *
- * Eligible results: `tool/result` nodes from turns `<= currentTurn - 1 -
- * keepRecentTurns`, not already placeholders, not pinned, not errors (when
- * preserved), no non-text blocks (when preserved), not from an excluded tool,
- * and at least `minChars` code points long. Returns candidates only; the Host
- * appends the replacements inside the open step.
+ * Window counting (B semantics): only completed turns (`turn < currentTurn`)
+ * that carry at least one non-placeholder `tool/result` node occupy a slot in
+ * the protected window. Pure-chat turns, aborted/empty turns and turns whose
+ * tool results were manually deleted do not push older results out of the
+ * window. Already-auto-pruned turns stay counted via their remaining
+ * placeholders so the window never shifts backwards as results are pruned.
+ *
+ * Eligible results: `tool/result` nodes from turns older than the kept
+ * tool-bearing turns (i.e. `turn < cutoffTurn` when fewer than `keepRecentTurns`
+ * such turns exist beyond the cutoff), not already placeholders, not pinned,
+ * not errors (when preserved), no non-text blocks (when preserved), not from
+ * an excluded tool, and at least `minChars` code points long. Returns
+ * candidates only; the Host appends the replacements inside the open step.
  * @param events - current surface events, oldest first.
  * @param options - { currentTurn, config, toolNames, pinnedCallIds, maxCandidates }.
- * @returns { targetMaxTurn, candidates }.
+ * @returns { targetMaxTurn, protectedTurns, cutoffTurn, candidates }.
  */
 export function planAutoPrune(events, options = {}) {
   const config = options.config ?? AUTO_PRUNE_DEFAULTS
-  const result = { targetMaxTurn: -1, candidates: [] }
+  const result = { targetMaxTurn: -1, protectedTurns: [], cutoffTurn: -1, candidates: [] }
   if (config.enabled !== true || !Number.isSafeInteger(options.currentTurn)) return result
   const keep = Number.isSafeInteger(config.keepRecentTurns) ? config.keepRecentTurns : AUTO_PRUNE_DEFAULTS.keepRecentTurns
-  const targetMaxTurn = options.currentTurn - 1 - keep
-  result.targetMaxTurn = targetMaxTurn
-  if (targetMaxTurn < 0 || !Array.isArray(events)) return result
+  const protectedSet = new Set()
+  if (Array.isArray(events)) {
+    // Placeholders count as tool results of their turn: pruning one turn must
+    // never slide the protected window onto the next turn. Turns whose results
+    // were all manually deleted no longer have surface tool results and do not
+    // occupy a slot in the protected window.
+    const turnHasSurfaceResult = new Set()
+    for (const event of events) {
+      if (event === null || typeof event !== 'object' || event.type !== 'tool/result') continue
+      const turn = event.data?.turn
+      if (Number.isSafeInteger(turn) && turn < options.currentTurn) turnHasSurfaceResult.add(turn)
+    }
+    const desc = [...turnHasSurfaceResult].sort((a, b) => b - a)
+    for (let index = 0; index < Math.min(keep, desc.length); index += 1) protectedSet.add(desc[index])
+    result.protectedTurns = desc.slice(0, Math.min(keep, desc.length)).sort((a, b) => a - b)
+    result.cutoffTurn = result.protectedTurns.length > 0
+      ? Math.min(...result.protectedTurns)
+      : options.currentTurn
+  }
+  if (!Array.isArray(events) || result.cutoffTurn < 0) return result
+  result.targetMaxTurn = result.cutoffTurn - 1
   const excluded = new Set(Array.isArray(config.excludedTools) ? config.excludedTools : [])
   const toolNames = options.toolNames instanceof Map ? options.toolNames : new Map()
   const pinned = options.pinnedCallIds instanceof Set ? options.pinnedCallIds : new Set()
@@ -1926,7 +1968,7 @@ export function planAutoPrune(events, options = {}) {
     const message = data?.message
     if (data === null || typeof data !== 'object' || message === null || typeof message !== 'object') continue
     const turn = data.turn
-    if (!Number.isSafeInteger(turn) || turn > targetMaxTurn) continue
+    if (!Number.isSafeInteger(turn) || turn >= result.cutoffTurn || protectedSet.has(turn)) continue
     if (isAutoPlaceholder(event)) continue
     const callId = typeof message.toolCallId === 'string' ? message.toolCallId : ''
     if (callId.length > 0 && pinned.has(callId)) continue
@@ -1987,6 +2029,11 @@ export function autoRuleSummary(config = AUTO_PRUNE_DEFAULTS) {
   return `保留最近 ${config.keepRecentTurns} 轮 · ≥${config.minChars} 字 · ${config.preserveErrors ? '错误结果保留' : '错误结果也清'} · ${excluded}`
 }
 
+/** Turn-count label used by brief summaries; clarifies the tool-bearing window rule. */
+export function autoTurnWindowLabel(turns) {
+  return Number.isSafeInteger(turns) && turns > 0 ? `留 ${turns} 个有工具结果的轮` : '不留已结束轮（下一请求即清）'
+}
+
 /** One quiet line for the dialog / status check. */
 export function formatAutoBrief(info = {}) {
   if (info.enabled !== true) return '自动清理：关'
@@ -1994,27 +2041,37 @@ export function formatAutoBrief(info = {}) {
   const count = Number.isSafeInteger(info.count) ? info.count : 0
   const freed = Number.isSafeInteger(info.freedTokens) ? info.freedTokens : 0
   const cleaned = count > 0 ? ` · 已清 ${count} 条 ≈${freed.toLocaleString('en-US')} tok` : ''
-  return `自动清理：开 · 留 ${config.keepRecentTurns} 轮 · ≥${config.minChars} 字${cleaned}`
+  return `自动清理：开 · ${autoTurnWindowLabel(config.keepRecentTurns)} · ≥${config.minChars} 字${cleaned}`
 }
 
 /** Detailed on-demand status (command output; never shown automatically). */
 export function formatAutoStatus(info = {}) {
   const config = info.config ?? AUTO_PRUNE_DEFAULTS
   const lines = []
-  const overrideNote = info.override === true ? ' · 本会话覆盖了补丁默认值' : ''
+  const overrideNote = info.override === true || info.enabledOverridden === true || info.keepTurnsOverridden === true
+    ? ' · 本会话覆盖了补丁默认值' : ''
+  const turnsNote = info.keepTurnsOverridden === true ? '（轮数为本会话自定义）' : ''
+  const summaryWithTurns = (cfg) => autoRuleSummary(cfg).replace(
+    `保留最近 ${cfg.keepRecentTurns} 轮`,
+    `保留最近 ${cfg.keepRecentTurns} 个有工具结果的轮次${turnsNote}`,
+  )
   if (info.enabled !== true) {
-    lines.push(`自动清理：关（规则：${autoRuleSummary(config)}）${overrideNote}`)
+    lines.push(`自动清理：关（规则：${summaryWithTurns(config)}）${overrideNote}`)
     lines.push('开启：/ctxmgr auto on（只影响本会话，状态写入会话日志）')
+    lines.push('调整保留轮数：/ctxmgr auto turns <0-50> · 恢复默认轮数：/ctxmgr auto turns default')
     return lines.join('\n')
   }
-  lines.push(`自动清理：开（${autoRuleSummary(config)}）${overrideNote}`)
+  lines.push(`自动清理：开（${summaryWithTurns(config)}）${overrideNote}`)
   const count = Number.isSafeInteger(info.count) ? info.count : 0
   const freed = Number.isSafeInteger(info.freedTokens) ? info.freedTokens : 0
-  const pins = Number.isSafeInteger(info.pins) ? info.pins : 0
+  const lockNote = Number.isSafeInteger(info.lockedCount)
+    ? `手动锁定 ${info.lockedCount} 条、恢复保护 ${Number.isSafeInteger(info.restoredProtectedCount) ? info.restoredProtectedCount : 0} 个工具调用（均不会被自动清理）`
+    : `已固定跳过 ${Number.isSafeInteger(info.pins) ? info.pins : 0} 条`
   if (count === 0) {
     lines.push('本会话尚未自动清理任何工具结果；下一次请求开始时会按上面的规则检查旧轮次。')
+    if (Number.isSafeInteger(info.lockedCount)) lines.push(lockNote + '。')
   } else {
-    lines.push(`本会话已自动清理 ${count} 条工具结果，估算节省 ≈${freed.toLocaleString('en-US')} tok（启发式估算）${pins > 0 ? `；已固定跳过 ${pins} 条` : ''}。`)
+    lines.push(`本会话已自动清理 ${count} 条工具结果，估算节省 ≈${freed.toLocaleString('en-US')} tok（启发式估算）；${lockNote}。`)
     const recent = Array.isArray(info.recent) ? info.recent.slice(-5) : []
     if (recent.length > 0) {
       lines.push('最近清理（/ctxmgr restore <序号> 可恢复单条，恢复后会固定不再被自动清理）：')
@@ -2037,15 +2094,25 @@ export function formatAutoStatus(info = {}) {
 /** Preview of what the next auto-prune pass would do (no mutation). */
 export function formatAutoPreview(plan, config = AUTO_PRUNE_DEFAULTS) {
   const candidates = Array.isArray(plan?.candidates) ? plan.candidates : []
+  const protectedLabel = Array.isArray(plan?.protectedTurns) && plan.protectedTurns.length > 0
+    ? `保护的已结束工具轮：${plan.protectedTurns.join('、')}（纯文字/空轮不占名额）`
+    : '当前没有需要保留的已结束工具结果轮'
   if (candidates.length === 0) {
-    return `自动清理预览：下一轮没有符合条件的工具结果（${autoRuleSummary(config)}）。`
+    return `自动清理预览：下一轮没有符合条件的工具结果（${protectedLabel}；${autoRuleSummary(config)}）。`
   }
   const freed = candidates.reduce((sum, item) => sum + (item.freedTokens ?? 0), 0)
-  const lines = [`自动清理预览：下一轮将清理 ${candidates.length} 条工具结果，估算释放 ≈${freed.toLocaleString('en-US')} tok（${autoRuleSummary(config)}）：`]
-  for (const item of candidates.slice(0, 15)) {
-    lines.push(`  #${item.seq} turn ${item.turn} · ${item.tool} · ${item.charsBefore} chars → 占位符 ≈${item.freedTokens} tok`)
+  const perPass = Number.isSafeInteger(plan?.maxPerPass) && plan.maxPerPass > 0 ? plan.maxPerPass : 40
+  const shown = candidates.slice(0, perPass)
+  const freedShown = shown.reduce((sum, item) => sum + (item.freedTokens ?? 0), 0)
+  const batchNote = candidates.length > perPass
+    ? `单次请求最多清理 ${perPass} 条（剩余 ${candidates.length - perPass} 条后续分批处理）`
+    : `下一轮请求将清理这 ${candidates.length} 条`
+  const lines = [`自动清理预览：符合条件的候选共 ${candidates.length} 条（${batchNote}；本轮预计释放 ≈${freedShown.toLocaleString('en-US')} tok）`]
+  lines.push(`  ${protectedLabel}`)
+  for (const item of shown.slice(0, 15)) {
+    lines.push(`  #${item.seq} turn ${item.turn} · ${item.tool} · 原文 ${item.charsBefore} 字 → 约省 ${item.freedTokens} tok`)
   }
-  if (candidates.length > 15) lines.push(`  …另 ${candidates.length - 15} 条未展开`)
+  if (shown.length > 15) lines.push(`  …另 ${shown.length - 15} 条本轮候选未展开`)
   lines.push('预览不改动任何内容，只列当前表面上的候选。')
   return lines.join('\n')
 }

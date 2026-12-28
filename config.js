@@ -43,7 +43,7 @@
  */
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { AUTO_PRUNE_DEFAULTS } from './core.js'
+import { AUTO_KEEP_TURNS_LIMIT, AUTO_PRUNE_DEFAULTS } from './core.js'
 
 /** Defaults for the complete plugin config, matching `AUTO_PRUNE_DEFAULTS`. */
 export const CONFIG_DEFAULTS = Object.freeze({
@@ -56,7 +56,7 @@ export const CONFIG_DEFAULTS = Object.freeze({
  * They mirror `autoPruneConfig()` in core.js; keep both in sync.
  */
 export const AUTO_PRUNE_LIMITS = Object.freeze({
-  keepRecentTurns: Object.freeze({ min: 0, max: 50 }),
+  keepRecentTurns: AUTO_KEEP_TURNS_LIMIT,
   minChars: Object.freeze({ min: 1, max: 10_000_000 }),
   placeholderPreviewChars: Object.freeze({ min: 0, max: 2000 }),
 })
@@ -82,7 +82,7 @@ export function createConfigSchema(Schema) {
       .default(AUTO_PRUNE_DEFAULTS.enabled)
       .description('请求前清理旧工具结果。默认开启，可用 /ctxmgr auto on|off 覆盖当前会话。'),
     keepRecentTurns: integer('keepRecentTurns')
-      .description('保留最近多少个已结束的对话轮次。设为 0 时，刚结束的一轮也可纳入候选。'),
+      .description('保留最近多少个有工具结果的已结束轮次（纯文字/空轮不占名额）。设为 0 时，刚结束的工具结果在下一次请求也可纳入候选；可用 /ctxmgr auto turns <0-50> 覆盖当前会话。'),
     minChars: integer('minChars')
       .description('只清理文本字符数达到此阈值的工具结果。'),
     preserveErrors: z.boolean()

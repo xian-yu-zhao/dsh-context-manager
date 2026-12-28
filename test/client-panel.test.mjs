@@ -261,6 +261,7 @@ async function openPanel(events, options = {}) {
     addEventListener() { /* the Escape listener is not exercised here */ },
     removeEventListener() { /* no-op */ },
   }
+  const httpCalls = []
   const sandbox = {
     window: { __ModuleLoader__: { load(value) { config = value } } },
     console,
@@ -269,6 +270,33 @@ async function openPanel(events, options = {}) {
     setTimeout,
     clearTimeout,
     document,
+    async fetch(_url, init) {
+      const payload = JSON.parse(init.body)
+      httpCalls.push(payload)
+      commandCalls.push([payload.sessionId, payload.line])
+      const line = payload.line
+      let result
+      let provided = false
+      if (typeof options.respond === 'function') {
+        const response = await options.respond(line, { windowState, commandCalls, tick })
+        if (response !== undefined) {
+          provided = true
+          result = response !== null && typeof response === 'object' && response.__rawResult === true
+            ? response.result
+            : response
+        }
+      }
+      if (!provided) {
+        if (line === '/ctxmgr ui-status') result = { kind: 'success', data: {
+          sessionId, auto: { effective: 'on', visible: { keepRecentTurns: 1, minChars: 1000 } }, undo: { manual: [] },
+        } }
+        else if (line === '/ctxmgr pins') result = { kind: 'success', seqs: foldPinsFromWindow(windowState), text: `pins:${foldPinsFromWindow(windowState).join(',')}` }
+        else result = { kind: 'success', text: '' }
+      }
+      if (result === undefined) return { status: 200, text: async () => '{"unexpected":true}' }
+      const serialized = JSON.stringify(result)
+      return { status: 200, text: async () => serialized, json: async () => result }
+    },
   }
   vm.runInContext(clientSource, vm.createContext(sandbox), { filename: 'client.js' })
   assert.equal(typeof config?.factory, 'function', 'client.js must register one factory')
@@ -318,6 +346,7 @@ async function openPanel(events, options = {}) {
     manager,
     windowState,
     commandCalls,
+    httpCalls,
     registrations,
     lines: () => commandCalls.map((call) => call[1]),
   }
@@ -358,6 +387,87 @@ test('auto settings separates read-only inspection, session switch, and a named 
   assert.doesNotMatch(textOf(panel.view.get()), /preview-only/)
   await click('auto-restore')
   assert.deepEqual(panel.lines().filter((line) => line.includes('undo-batch')), ['/ctxmgr undo-batch auto-full-id'])
+})
+
+test('auto settings edits session keepRecentTurns via presets, input and reset without touching the global toggle', async () => {
+  let effective = 'on'
+  let keepRecentTurns = 1
+  let defaultKeepRecentTurns = 1
+  let turnsOverride = false
+  let enabledSource = 'config'
+  const respond = (line) => {
+    if (line === '/ctxmgr ui-status') return { kind: 'success', text: JSON.stringify({
+      sessionId: 'session-1', undo: { manual: [] }, auto: {
+        effective, source: enabledSource === 'session' ? 'session' : 'config', enabledSource,
+        defaultKeepRecentTurns, turnsOverride, turnsSource: turnsOverride ? 'session' : 'config',
+        visible: { keepRecentTurns, minChars: 1000 },
+        recentRestorable: { batchId: null, count: 0 }, recent: [],
+      },
+    }) }
+    if (line.startsWith('/ctxmgr auto turns ')) {
+      const arg = line.slice('/ctxmgr auto turns '.length)
+      if (arg === 'default') { keepRecentTurns = defaultKeepRecentTurns; turnsOverride = false } else {
+        keepRecentTurns = Number(arg); turnsOverride = true
+      }
+      return { kind: 'success', text: `turns -> ${keepRecentTurns}` }
+    }
+    if (line === '/ctxmgr auto off') { effective = 'off'; enabledSource = 'session'; return { kind: 'success', text: 'off' } }
+    if (line === '/ctxmgr auto follow') { enabledSource = 'config'; effective = 'on'; return { kind: 'success', text: 'follow' } }
+    return undefined
+  }
+  const panel = await openPanel([], { respond })
+  const click = async (action, filter) => {
+    const nodes = byAction(panel.view.get(), action)
+    const target = filter === undefined ? nodes[0] : nodes.find(filter)
+    assert.ok(target, `button ${action} exists`)
+    await target.props.onClick()
+    await tick()
+  }
+  const turnsInput = () => byField(panel.view.get(), 'auto-turns')[0]
+  await click('auto-settings')
+  assert.equal(turnsInput().props.value, '1')
+  assert.equal(turnsInput().props.type, 'number')
+  assert.equal(turnsInput().props.min, 0)
+  assert.equal(turnsInput().props.max, 50)
+  assert.equal(byAction(panel.view.get(), 'auto-turns-reset').length, 0, 'no reset button when following default turns')
+
+  // Preset button writes `auto turns 3` only — never toggles on/off.
+  await click('auto-turns-preset', (node) => node.props['data-turns'] === '3')
+  assert.ok(panel.lines().includes('/ctxmgr auto turns 3'))
+  assert.equal(keepRecentTurns, 3)
+  assert.equal(turnsInput().props.value, '3')
+  assert.ok(byAction(panel.view.get(), 'auto-turns-reset').length === 1)
+  assert.ok(!panel.lines().some((line) => line === '/ctxmgr auto off' || line === '/ctxmgr auto on'))
+
+  // Out-of-range manual input does not send a command, and typing alone never writes.
+  const beforeInvalid = panel.lines().length
+  change(turnsInput(), '51')
+  await tick()
+  assert.equal(panel.lines().length, beforeInvalid, 'typing must not immediately write records')
+  await click('auto-turns-apply')
+  assert.equal(panel.lines().length, beforeInvalid)
+
+  // Valid manual input + apply writes once.
+  change(turnsInput(), '0')
+  await tick()
+  assert.equal(turnsInput().props.value, '0')
+  await click('auto-turns-apply')
+  assert.ok(panel.lines().includes('/ctxmgr auto turns 0'))
+  assert.equal(keepRecentTurns, 0)
+
+  // Reset button restores default turns only.
+  defaultKeepRecentTurns = 1
+  await click('auto-turns-reset')
+  assert.ok(panel.lines().includes('/ctxmgr auto turns default'))
+  assert.equal(turnsOverride, false)
+  assert.equal(turnsInput().props.value, '1')
+
+  // Enabled override offers `auto-follow` which resets switch only, keeping turn overrides intact.
+  await click('auto-switch')
+  assert.equal(effective, 'off')
+  await click('auto-follow')
+  assert.ok(panel.lines().includes('/ctxmgr auto follow'))
+  assert.equal(enabledSource, 'config')
 })
 
 test('undo this cleanup uses the receipt batch even when a newer hand-made batch exists', async () => {
@@ -1142,6 +1252,132 @@ test('panel: explicit deletion still requires the confirm step', async () => {
   await byAction(tree, 'confirm-delete')[0].props.onClick()
   await tick()
   assert.deepEqual(deleteLines(), ['/ctxmgr delete 2', '/ctxmgr deleteturn 1,2'])
+})
+
+test('danger buttons never use wallpaper-overridable --dsw-alias-bg-base as label color, and queries never fall back to slash commands', async () => {
+  // CSS guard: wallpaper-engine sets --dsw-alias-bg-base: transparent !important on body.
+  const cssDangerLine = clientSource.split('\n').find((line) => line.includes('.dshmm-small[data-danger="true"]{'))
+  assert.ok(cssDangerLine, 'danger button CSS rule exists')
+  assert.ok(!cssDangerLine.includes('color:var(--dsw-alias-bg-base)'), 'danger label must not use bg-base (wallpaper plugin makes bg-base transparent)')
+  assert.ok(cssDangerLine.includes('--dsw-alias-label-on-color'), 'danger label uses official colored-fill foreground token')
+  assert.ok(cssDangerLine.includes('--dsw-static-red-600'), 'danger fill is static red-600 so white label keeps high contrast in both light and dark themes')
+
+  // Primary buttons use official fill + primary-foreground pair (in DSH dark theme brand-primary
+  // is near-white #f9fafb, so pairing it with always-white label-on-color makes text invisible).
+  const primaryLine = clientSource.split('\n').find((line) => line.includes('.dshmm-small.dshmm-primary{'))
+  assert.ok(primaryLine, 'primary button CSS rule exists')
+  assert.ok(primaryLine.includes('--dsw-alias-button-primary-fill') && primaryLine.includes('--dsw-alias-label-primary-foreground'))
+  assert.ok(!primaryLine.includes('color:var(--dsw-alias-label-on-color,#ffffff)!important}'), 'primary button must not pair brand fill with always-white label-on-color')
+
+  // When direct HTTP API is unavailable (404 plain text, e.g. un-upgraded Host),
+  // opening the panel and refreshing state must NEVER call remote.commands.execute
+  // for read-only ui-status / pins (which log command cards into the chat).
+  const slashCalls = []
+  const events = [userEvent(1, 1, 'hi'), pinRecord(2, [1], true)]
+  const panel = await openPanel(events, {
+    hasMore: true,
+    respond: (line) => {
+      slashCalls.push(line)
+      return { kind: 'success', text: '' }
+    },
+  })
+  // Simulate un-upgraded Host by replacing manager.queryHost to return undefined and
+  // forcing a refresh via clicking retry/refresh paths:
+  panel.manager.queryHost = async () => undefined
+  await panel.manager.executeCommand?.('noop')?.catch?.(() => {}) // no-op guard; read below via refresh button
+  const initialSlashCount = slashCalls.length
+  // Trigger auto settings open -> calls refreshCleanupState() internally (must use queryHost only).
+  await byAction(panel.view.get(), 'auto-settings')[0].props.onClick()
+  await tick()
+  const newSlash = slashCalls.slice(initialSlashCount)
+  assert.equal(newSlash.filter((line) => line === '/ctxmgr ui-status' || line === '/ctxmgr pins').length, 0,
+    'opening panel or refreshing status must not issue slash commands that produce chat cards')
+})
+
+test('fix 3: turn view marks only real open steps as in-progress and locks out turns containing pins', async () => {
+  const turnEvent = (seq, type, turn) => ev(seq, type, turn, { turn })
+  const stepEvent = (seq, type, turn, step) => ev(seq, type, turn, { turn, step })
+  const events = [
+    turnEvent(1, 'turn/start', 1), stepEvent(2, 'step/start', 1, 0),
+    userEvent(3, 1, 'turn one prompt'),
+    assistantEvent(4, 1, 'assistant with tool'),
+    toolCallEvent(5, 1, 'call-t1', 'read'), toolResultEvent(6, 1, 'call-t1', 'result one'),
+    stepEvent(7, 'step/end', 1, 0), turnEvent(8, 'turn/end', 1),
+    turnEvent(9, 'turn/start', 2), stepEvent(10, 'step/start', 2, 0),
+    userEvent(11, 2, 'turn two pure chat'), assistantEvent(12, 2, 'plain text reply'),
+    stepEvent(13, 'step/end', 2, 0), turnEvent(14, 'turn/end', 2),
+    turnEvent(15, 'turn/start', 3), stepEvent(16, 'step/start', 3, 0),
+    userEvent(17, 3, 'turn three running prompt'),
+    pinRecord(18, [6], true),
+  ]
+  // Scenario A: Host reports openStep for turn 3 -> only turn 3 is in-progress.
+  const panel = await openPanel(events, {
+    respond: (line) => {
+      if (line === '/ctxmgr ui-status') return { kind: 'success', text: JSON.stringify({
+        sessionId: 'session-1', openStep: { turn: 3, step: 0, startSeq: 16 },
+        auto: { effective: 'on', visible: { keepRecentTurns: 1, minChars: 1000 } }, undo: { manual: [] },
+      }) }
+      return undefined
+    },
+  })
+  const view = panel.view
+  const turnRows = () => findAll(view.get(), (node) => classList(node).includes('dshmm-row') && String(node.props?.key ?? '').startsWith('turn-'))
+  const rowFor = (turn) => turnRows().find((row) => row.props.key === `turn-${turn}`)
+  assert.equal(textOf(rowFor(1)).includes('inProgressNote'), false)
+  assert.equal(textOf(rowFor(2)).includes('inProgressNote'), false, 'closed text-only newest turn must not be labelled in-progress')
+  assert.equal(textOf(rowFor(3)).includes('inProgressNote'), true, 'open step turn is labelled in-progress')
+
+  assert.equal(rowFor(1).props['data-locked'], 'true')
+  assert.ok(textOf(rowFor(1)).includes('turnLockedChip'))
+  assert.equal(rowCheckbox(rowFor(1)).props.disabled, true)
+  const turnDeleteBtn = findAll(rowFor(1), (node) => node.type === 'button' && String(node.props?.className ?? '').includes('dshmm-iconbtn'))[0]
+  assert.equal(turnDeleteBtn.props.disabled, true, 'delete-turn button is disabled for locked turn')
+
+  assert.equal(rowFor(2).props['data-locked'], undefined)
+  assert.equal(rowCheckbox(rowFor(2)).props.disabled, false)
+
+  check(sectionCheckbox(view.get(), 'turnsSection'), true)
+  assert.deepEqual(
+    turnRows().filter((row) => rowCheckbox(row).props.checked).map((row) => row.props.key),
+    ['turn-2', 'turn-3'],
+  )
+  await byAction(view.get(), 'delete-selected-turns')[0].props.onClick()
+  assert.ok(textOf(view.get()).includes('confirmBatchTurns{"count":2}'))
+  await byAction(view.get(), 'confirm-delete')[0].props.onClick()
+  await tick()
+  assert.ok(panel.lines().includes('/ctxmgr deleteturn 2,3'), 'locked turn 1 is never sent to deleteturn')
+
+  // Scenario B: idle session (openStep null) even though last turn has surface messages -> nothing is in-progress.
+  const idlePanel = await openPanel([
+    turnEvent(1, 'turn/start', 1), stepEvent(2, 'step/start', 1, 0),
+    userEvent(3, 1, 'only prompt'), assistantEvent(4, 1, 'reply'),
+    stepEvent(5, 'step/end', 1, 0), turnEvent(6, 'turn/end', 1),
+  ], {
+    respond: (line) => line === '/ctxmgr ui-status'
+      ? { kind: 'success', text: JSON.stringify({ sessionId: 'session-1', openStep: null, undo: { manual: [] } }) }
+      : undefined,
+  })
+  const idleTurnRow = findAll(idlePanel.view.get(), (node) => String(node.props?.key ?? '') === 'turn-1')[0]
+  assert.equal(textOf(idleTurnRow).includes('inProgressNote'), false, 'idle session has no in-progress turn')
+
+  // Scenario C: a running turn between steps (turn/start + step/end, no open step)
+  // or a turn with no visible messages after step/start is still in-progress.
+  const betweenStepsPanel = await openPanel([
+    turnEvent(1, 'turn/start', 1), stepEvent(2, 'step/start', 1, 0),
+    userEvent(3, 1, 'turn one'), assistantEvent(4, 1, 'reply'),
+    stepEvent(5, 'step/end', 1, 0),
+    turnEvent(6, 'turn/end', 1),
+    turnEvent(7, 'turn/start', 2), stepEvent(8, 'step/start', 2, 0),
+    userEvent(9, 2, 'turn two'), stepEvent(10, 'step/end', 2, 0),
+    stepEvent(11, 'step/start', 2, 1), // step 1 started, model has produced nothing visible yet
+  ], {
+    respond: (line) => line === '/ctxmgr ui-status'
+      ? { kind: 'success', text: JSON.stringify({ sessionId: 'session-1', openStep: { turn: 2, step: 1, startSeq: 11 }, undo: { manual: [] } }) }
+      : undefined,
+  })
+  const turn2Row = findAll(betweenStepsPanel.view.get(), (node) => String(node.props?.key ?? '') === 'turn-2')[0]
+  assert.equal(textOf(turn2Row).includes('inProgressNote'), true,
+    'an open turn in step 1 with no post-start visible items yet is still in-progress')
 })
 
 test('panel: 2.0 mutating commands fail closed on a missing or unknown host result', async () => {

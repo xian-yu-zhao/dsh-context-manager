@@ -3,8 +3,10 @@
       name: '@xian-yu-zhao/dsh-context-manager'
       # autoPrune is ON by default (keepRecentTurns 1, minChars 1000, errors
       # preserved, non-text skipped, excludedTools [skill, write, edit, task]).
-      # Set enabled: false to turn it off globally, or use /autoprune_off for
-      # one session. Uncomment and adjust only if you want different defaults.
+      # keepRecentTurns counts completed turns that have tool results (pure-chat
+      # or empty turns do not take slots). Set enabled: false to turn it off
+      # globally, or use /autoprune_off for one session. Per-session keep turns:
+      # /ctxmgr auto turns <0-50|default>. Uncomment to change defaults.
       # config:
       #   autoPrune:
       #     enabled: true

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.2.0
+
+- 新增（面板直连 HTTP API，不再往聊天流弹命令卡片）：Host 通过 `ctx.inject(['connection'], ...)` 挂载 `POST /api/ctxmgr.panel`（`connection.fetch.register` 注册、宿主 owner 认证与同源围栏内），与 `/ctxmgr` 斜杠命令共用 `executeRaw(agent, rawInput)`，因此不写 `command/run` / `command/done`。面板状态读取、自动清理设置、清理预览与执行、删除、恢复、锁定/解锁、轻量化及转录召回卡恢复全部优先走该接口。只读查询在接口不可用时绝不回退斜杠命令（降级为本地折叠状态 + 重试入口）；写操作仅在 `404` 且响应体非本插件 JSON 错误（旧 Host 未挂载路由）时回退斜杠命令，收到响应或网络异常后绝不跨通道重发，防止写操作重复执行。请求 `Content-Length` 超 64 KiB 直接拒绝 413。斜杠命令 `/ctxmgr ...` 保留给手动输入使用。
+- 变更（自动清理保留窗口按「有工具结果的已结束轮」计数）：`planAutoPrune` 只把 `turn < currentTurn` 且当前表面仍有 `tool/result`（含已生成的自动占位符）的轮次纳入保留窗口，从新到旧保留 `keepRecentTurns`（默认 1，范围 0–50）个；纯文字回复、空轮、中止轮及工具结果已被手动删光的轮不占名额，已清理过的轮继续占名额（窗口不随清理往前滑）。`keepRecentTurns: 0` 表示刚结束的工具结果在下一次请求即可清理。`auto preview` 改用 `openTurnNumOf` 判定当前未闭合轮，在 `step/end` 与 `turn/end` 之间的间隙也与真实 `agent/request` pass 计窗口径一致。
+- 新增（本会话保留轮数覆盖与恢复跟随全局）：`/ctxmgr auto turns <0-50|default>`、`/ctxmgr auto follow`，面板「自动清理」区同步提供轮数输入框、`1/2/3/5 轮` 预设、应用与恢复默认按钮，并显示「本会话自定义 / 跟随全局默认」来源标识。覆盖写入 `plugin:context-manager/auto-setting`（`keepRecentTurns` 数字或 `null`、`enabledReset: true`），持久化于会话日志，不影响全局 patch。`resolvedAutoConfig` 统一供 pass、preview、status、`ui-status` 读取。
+- 修复（撤销可靠性与部分恢复失败后的可撤销性）：去掉 `op:'undo'` 台账 `reason` 字段一票否决；改用当前有效墓碑集（`deletedFromSurface` 排除已追加恢复副本的墓碑 + 仍存活的自动/轻量化占位符）、未 ack `restore` 队列排除集与 `planRestore` 预检共同判定可撤墓碑。恢复部分失败或被锁跳过后，剩余未恢复墓碑自动重新可撤，已恢复的绝不重复恢复。
+- 修复（入队后新增锁定 pin 的重放保护）：重放 `delete` / `clean` 时若目标展开闭包含已 pin 消息，仅将该目标 `ack` 为 `skipped` 并写 `skipped` 台账（注明被锁序号），同队列其余目标照常执行；`clean` 入队记录补存完整闭包 `groupSeqs` 并允许重放闭包是其子集（前序目标已删部分成员不误报组变化）；重放 `delete-turn` 逐个组 `skipPinned:true` 跳过含锁组删其余（部分生效 ack `applied` 并写明跳过序号，全锁则 `skipped`）；`lighten` 遇锁记 `skipped` 并补写台账。混合恢复与排队 `delete-turn` 在写任何记录或执行即时恢复前先预检 `ensureAgentListener`，无 Agent 请求作用域时零副作用报错。
+- 修复（轮视图进行中判定与含锁轮保护）：`/ctxmgr turns` 与面板「按轮删除」的「进行中」统一按当前未闭合 `openTurn` 判定（`ui-status` 附 `openTurn` 供分页兜底），纯文字已闭合轮与刚结束的最后一轮不再误标进行中。面板按删除闭包计算与 pin 集相交的「含锁轮」，禁用其复选框与删除按钮并提示锁定序号，「全选」只包含无锁轮；Host `deleteturn` 仍做二次拦截兜底。
+- 修复（面板按钮文字不可见）：壁纸插件（`dsh-plugin-wallpaper-engine`）会把 `--dsw-alias-bg-base` 置为 `transparent !important`，此前危险按钮用它当文字色导致全透明。现危险实心按钮固定 `--dsw-static-red-600` 背景 + `--dsw-alias-label-on-color` 白字；主按钮（预览、应用、开启自动清理等）使用官方配对的 `--dsw-alias-button-primary-fill` + `--dsw-alias-label-primary-foreground`（修复深色主题 `brand-primary` 为近白 `#f9fafb` 时白底白字不可见）；预设高亮使用 `label-primary`。顺带升级面板卡片、状态圆点胶囊、统计胶囊与按钮分级视觉。
+- 兼容与验证：无新增运行时依赖；bundle id、客户端 loader id、旧墓碑 / 队列 / ack / 台账记录格式向后兼容（新增可选字段 `groupSeqs` 与 `auto-setting` 字段对旧版透明）。Node 全量测试与 DSH `0.4.0-rc.1` 自带 Electron schema 测试通过，并在注入壁纸透明变量与真实 DSH 深色 token 下完成无头浏览器端到端渲染与直连 API 验证。
+
 ## 2.1.0
 
 - 面板的「撤销本次」和历史批次撤销按完整批次编号执行，不会误选随后产生的自动清理批次。

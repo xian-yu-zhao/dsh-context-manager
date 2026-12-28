@@ -47,6 +47,7 @@ import {
   formatCleanupPlan,
   formatCleanupRecommendations,
   isAutoPlaceholder,
+  isValidKeepRecentTurns,
   latestRestorableAutoBatch,
   manualUndoCandidates,
   matchUndoBatches,
@@ -188,7 +189,14 @@ const sessionIndexes = new WeakMap()
 function sessionIndex(session) {
   let state = sessionIndexes.get(session)
   if (state === undefined) {
-    state = { offset: 0, pins: new Set(), restoredCalls: new Set(), toolNames: new Map(), autoOverride: undefined }
+    state = {
+      offset: 0,
+      pins: new Set(),
+      restoredCalls: new Set(),
+      toolNames: new Map(),
+      autoOverride: undefined,
+      autoTurnsOverride: undefined,
+    }
     sessionIndexes.set(session, state)
   }
   const events = session.snapshotEvents(state.offset)
@@ -197,8 +205,14 @@ function sessionIndex(session) {
     const record = pluginRecordOf(event)
     if (record?.type === AUTO_PIN_TYPE && typeof record.data?.callId === 'string') {
       state.restoredCalls.add(record.data.callId)
-    } else if (record?.type === AUTO_SETTING_TYPE && typeof record.data?.enabled === 'boolean') {
-      state.autoOverride = record.data.enabled
+    } else if (record?.type === AUTO_SETTING_TYPE) {
+      // Newer records carry `enabled` (optional) and `keepRecentTurns` (number or
+      // null to reset). Legacy `{ enabled: boolean }` records still merge in.
+      const data = record.data ?? {}
+      if (typeof data.enabled === 'boolean') state.autoOverride = data.enabled
+      else if (data.enabledReset === true) state.autoOverride = undefined
+      if (isValidKeepRecentTurns(data.keepRecentTurns)) state.autoTurnsOverride = data.keepRecentTurns
+      else if (data.keepRecentTurns === null) state.autoTurnsOverride = undefined
     } else if (record?.type === PIN_TYPE && typeof record.data?.pinned === 'boolean' && Array.isArray(record.data?.seqs)) {
       for (const seq of record.data.seqs) {
         if (!Number.isSafeInteger(seq) || seq < 0) continue
@@ -230,10 +244,21 @@ function autoSessionOverride(session) {
   return sessionIndex(session).autoOverride
 }
 
-/** Effective enabled state: session override first, patch default otherwise. */
-function autoResolvedEnabled(session, baseConfig) {
-  const override = autoSessionOverride(session)
-  return override === undefined ? baseConfig.enabled === true : override
+/** Session keepRecentTurns override (0..50), or undefined when following config. */
+function autoSessionTurnsOverride(session) {
+  return sessionIndex(session).autoTurnsOverride
+}
+
+/** Merge global autoPrune config with per-session overrides into one effective config. */
+function resolvedAutoConfig(ctx, session) {
+  const base = autoConfigOf(ctx)
+  const enabledOverride = autoSessionOverride(session)
+  const turnsOverride = autoSessionTurnsOverride(session)
+  return {
+    ...base,
+    enabled: enabledOverride === undefined ? base.enabled === true : enabledOverride,
+    keepRecentTurns: turnsOverride === undefined ? base.keepRecentTurns : turnsOverride,
+  }
 }
 
 /**
@@ -411,6 +436,24 @@ function openStepOf(session) {
     : undefined
 }
 
+/**
+ * Number of the currently open (unclosed) turn, or undefined when idle.
+ * Unlike openStepOf, a turn remains open between steps (`step/end` without
+ * `turn/end`) and before its first `step/start`.
+ */
+function openTurnNumOf(session) {
+  const events = session.snapshotEvents()
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event.type === 'turn/end' || event.type === 'turn/start') {
+      if (event.type === 'turn/end') return undefined
+      const turn = event.data?.turn
+      return Number.isSafeInteger(turn) && turn >= 0 ? turn : undefined
+    }
+  }
+  return undefined
+}
+
 /** Append tombstone replacements for one plan inside an open turn/step. */
 function appendTombstones(session, runs, turn, step, batchId = undefined) {
   const tombstoneSeqs = []
@@ -488,6 +531,7 @@ function durableQueue(ctx, session) {
           targetSeq,
           batchId: typeof batchId === 'string' ? batchId : undefined,
           expectedSeqs: Array.isArray(record.data?.expectedSeqs) ? record.data.expectedSeqs : undefined,
+          groupSeqs: Array.isArray(record.data?.groupSeqs) ? record.data.groupSeqs : undefined,
           mode: record.data?.mode,
         })
       }
@@ -496,6 +540,15 @@ function durableQueue(ctx, session) {
   if (events.length > 0) state.checkedCount += events.length
   cache.set(session.id, state)
   return [...state.pending.values()]
+}
+
+/** Target seqs of restore operations already sitting in the durable queue (unacknowledged). */
+function pendingRestoreSeqSet(ctx, session) {
+  const set = new Set()
+  for (const entry of durableQueue(ctx, session)) {
+    if (entry.op === 'restore') set.add(entry.targetSeq)
+  }
+  return set
 }
 
 /** Durably enqueue one operation; plugin records need no open turn/step. */
@@ -731,15 +784,12 @@ async function undoBatch(ctx, agent, batchId) {
   if (isNamed && matches.length > 1 && !matches.some((entry) => entry.batchId === batchId)) {
     throw new Error(`批次前缀有歧义（匹配 ${matches.length} 条），请给更长的前缀或完整 batchId（/ctxmgr batches 查看台账）。`)
   }
-  // A batch counts as already undone when an undo ledger entry names it, or when
-  // none of its tombstones is on the surface any more. The ledger signal matters:
-  // a queued restore only lands on the next request, so back-to-back tool calls
-  // can still see the tombstone while the undo is already recorded.
-  const undoneIds = new Set(batches
-    .filter((entry) => entry.op === 'undo' && typeof entry.reason === 'string')
-    .map((entry) => entry.reason))
-  const stillOnSurface = matches.filter((entry) => !undoneIds.has(entry.batchId)
-    && entry.tombstoneSeqs.some((seq) => session.surface.nodes.includes(seq)))
+  // A tombstone remains undoable while it is on the surface and NOT already
+  // queued for restore. An undo ledger row written at queue time never hides
+  // the batch permanently: if part of the restore fails later, the remaining
+  // tombstones leave the restore queue and automatically become undoable again.
+  const pendingRestore = pendingRestoreSeqSet(ctx, session)
+  const stillOnSurface = matches.filter((entry) => undoableTombstonesOf(session, entry.tombstoneSeqs, pendingRestore).length > 0)
   const target = stillOnSurface.length === 0
     ? undefined
     : isNamed
@@ -749,17 +799,59 @@ async function undoBatch(ctx, agent, batchId) {
   if (target === undefined) {
     throw new Error(isNamed
       ? exactKnown
-        ? '该批次已没有仍可恢复的删除记录（可能已撤销、已恢复，或本身未生效）。'
-        : '找不到该批次记录（/ctxmgr batches 查看台账）。'
-      : '还没有可撤销的批次记录（台账为空、这些批次都已撤销，或只有恢复类操作）。')
+      ? '该批次已没有可重复撤销的删除记录（可能已在恢复队列、已恢复，或本身未生效）。'
+      : '找不到该批次记录（/ctxmgr batches 查看台账）。'
+      : '还没有可撤销的批次记录（台账为空、墓碑均已在恢复队列或已恢复，或只有恢复类操作）。')
   }
   return restoreBatchTarget(ctx, agent, session, target)
 }
 
-/** Restore every still-on-surface record of one ledger batch and record the undo. */
+/**
+ * Seqs that are live restorable records on the surface: developer/message
+ * tombstones not yet superseded by a restored assistant copy (via
+ * `deletedFromSurface`), plus live auto-prune placeholders (which are replaced
+ * in place on restore and therefore genuinely leave the surface).
+ */
+function activeTombstoneSeqSet(session) {
+  const events = surfaceEventsSync(session)
+  const bySeq = new Map(session.snapshotEvents().map((event) => [event.seq, event]))
+  const set = new Set()
+  for (const row of deletedFromSurface(events, bySeq)) set.add(row.tombstoneSeq)
+  const autoSeqs = new Set(autoRecordsOf(session).map((record) => record.placeholderSeq))
+  for (const event of events) {
+    if (autoSeqs.has(event.seq) && isAutoPlaceholder(event)) set.add(event.seq)
+  }
+  return set
+}
+
+/**
+ * Filter a batch's tombstoneSeqs down to those that can actually be restored
+ * right now: still an active tombstone on the surface, not already queued for
+ * restore, and accepted by planRestore (which rejects groups whose original
+ * tool results are no longer in the log).
+ */
+function undoableTombstonesOf(session, tombstoneSeqs, pendingRestore, activeSet = undefined) {
+  const active = activeSet ?? activeTombstoneSeqSet(session)
+  const result = []
+  const seen = new Set()
+  for (const seq of Array.isArray(tombstoneSeqs) ? tombstoneSeqs : []) {
+    if (!Number.isSafeInteger(seq) || seen.has(seq) || pendingRestore.has(seq) || !active.has(seq)) continue
+    try {
+      planRestore(session, seq)
+      seen.add(seq)
+      result.push(seq)
+    } catch {
+      // Already restored, unsupported or broken group: not an undo candidate.
+    }
+  }
+  return result
+}
+
+/** Restore every not-yet-queued tombstone of one ledger batch and record the undo. */
 async function restoreBatchTarget(ctx, agent, session, target) {
-  const restoreSeqs = target.tombstoneSeqs.filter((seq) => session.surface.nodes.includes(seq))
-  if (restoreSeqs.length === 0) throw new Error('该批次已没有仍在表面的删除记录（可能已恢复过）。')
+  const pendingRestore = pendingRestoreSeqSet(ctx, session)
+  const restoreSeqs = undoableTombstonesOf(session, target.tombstoneSeqs, pendingRestore)
+  if (restoreSeqs.length === 0) throw new Error('该批次已没有可重复撤销的删除记录（可能已在恢复队列或已恢复）。')
   const undoBatchId = randomUUID()
   const result = await restoreMessages(ctx, agent, restoreSeqs, { batchId: undoBatchId })
   appendBatchLedger(session, {
@@ -790,7 +882,11 @@ async function restoreBatchTarget(ctx, agent, session, target) {
 async function undoAutoBatch(ctx, agent) {
   const session = liveSession(ctx, agent)
   const batches = batchesFromLog(ctx, session)
-  const target = latestRestorableAutoBatch(batches, session.surface.nodes)
+  const liveSet = new Set(session.surface.nodes)
+  const autoOnlyLive = batches.map((entry) => entry.op === 'auto-prune'
+    ? { ...entry, tombstoneSeqs: (entry.tombstoneSeqs ?? []).filter((seq) => liveSet.has(seq)) }
+    : entry)
+  const target = latestRestorableAutoBatch(autoOnlyLive, liveSet, pendingRestoreSeqSet(ctx, session))
   if (target === undefined) throw new Error('还没有可撤销的自动清理批次（或最近一批已恢复）。')
   return restoreBatchTarget(ctx, agent, session, target)
 }
@@ -983,13 +1079,13 @@ function restoreOne(session, tombstoneSeq, turn, step) {
 function autoPrunePass(ctx, agent, session, turn, step) {
   try {
     if (!Number.isSafeInteger(turn) || !Number.isSafeInteger(step)) return
-    const base = autoConfigOf(ctx)
-    if (!autoResolvedEnabled(session, base)) return
+    const effective = resolvedAutoConfig(ctx, session)
+    if (effective.enabled !== true) return
     const events = surfaceEventsSync(session)
     const bySeq = new Map(events.map((event) => [event.seq, event]))
     const plan = planAutoPrune(events, {
       currentTurn: turn,
-      config: { ...base, enabled: true },
+      config: { ...effective, enabled: true },
       toolNames: sessionIndex(session).toolNames,
       pinnedCallIds: autoPinnedCallIds(session, events),
       maxCandidates: AUTO_MAX_PER_PASS,
@@ -1112,16 +1208,23 @@ function lightenMessage(ctx, agent, seq, mode = 'metadata') {
 /** Snapshot the auto-prune state for status / brief output. */
 function autoStatusInfo(ctx, session) {
   const base = autoConfigOf(ctx)
-  const override = autoSessionOverride(session)
-  const enabled = override === undefined ? base.enabled === true : override
+  const enabledOverride = autoSessionOverride(session)
+  const turnsOverride = autoSessionTurnsOverride(session)
+  const effective = resolvedAutoConfig(ctx, session)
+  const enabled = effective.enabled
   const records = autoRecordsOf(session).filter((record) => record.mode === undefined)
   return {
     enabled,
-    config: base,
-    override: override !== undefined && override !== base.enabled,
+    config: effective,
+    defaultKeepRecentTurns: base.keepRecentTurns,
+    override: enabledOverride !== undefined || turnsOverride !== undefined,
+    enabledOverridden: enabledOverride !== undefined,
+    keepTurnsOverridden: turnsOverride !== undefined,
     count: records.length,
     freedTokens: records.reduce((sum, entry) => sum + entry.freedTokens, 0),
     pins: autoPinnedCallIds(session).size,
+    lockedCount: sessionIndex(session).pins.size,
+    restoredProtectedCount: sessionIndex(session).restoredCalls.size,
     recent: records,
   }
 }
@@ -1135,8 +1238,12 @@ function uiStatusInfo(ctx, session) {
   const base = autoConfigOf(ctx)
   const info = autoStatusInfo(ctx, session)
   const override = autoSessionOverride(session)
+  const turnsOverride = autoSessionTurnsOverride(session)
+  const effective = resolvedAutoConfig(ctx, session)
   const live = session.surface.nodes
   const liveSet = live instanceof Set ? live : new Set(live)
+  const pendingRestore = pendingRestoreSeqSet(ctx, session)
+  const activeTombstones = activeTombstoneSeqSet(session)
   const batches = batchesFromLog(ctx, session)
   const recent = info.recent.slice(-8).reverse().map((entry) => ({
     placeholderSeq: entry.placeholderSeq,
@@ -1151,21 +1258,30 @@ function uiStatusInfo(ctx, session) {
     batchId: typeof entry.batchId === 'string' ? entry.batchId : null,
     restorable: liveSet.has(entry.placeholderSeq),
   }))
-  const restorable = latestRestorableAutoBatch(batches, liveSet)
+  // Only include auto batches whose placeholders still exist on the surface as
+  // live auto placeholders (restored ones have been replaced by real content,
+  // so they already left the surface).
+  const restorable = latestRestorableAutoBatch(batches, activeTombstones, pendingRestore)
   return {
     sessionId: session.id,
+    openStep: openStepOf(session) ?? null,
+    openTurn: openTurnNumOf(session) ?? null,
     auto: {
       effective: info.enabled ? 'on' : 'off',
       on: info.enabled,
       off: !info.enabled,
       source: override === undefined ? 'config' : 'session',
       override: override !== undefined,
+      enabledSource: override === undefined ? 'config' : 'session',
+      turnsSource: turnsOverride === undefined ? 'config' : 'session',
+      turnsOverride: turnsOverride !== undefined,
+      defaultKeepRecentTurns: base.keepRecentTurns,
       visible: {
-        ...base,
+        ...effective,
         enabled: info.enabled,
-        excludedTools: Array.isArray(base.excludedTools) ? [...base.excludedTools] : [],
+        excludedTools: Array.isArray(effective.excludedTools) ? [...effective.excludedTools] : [],
       },
-      ruleSummary: autoRuleSummary({ ...base, enabled: info.enabled }),
+      ruleSummary: autoRuleSummary({ ...effective, enabled: info.enabled }),
       count: info.count,
       freedTokens: info.freedTokens,
       pins: info.pins,
@@ -1175,7 +1291,14 @@ function uiStatusInfo(ctx, session) {
         : { batchId: restorable.batchId, count: restorable.count, restorableSeqs: [...restorable.restorableSeqs] },
     },
     undo: {
-      manual: manualUndoCandidates(batches, liveSet),
+      manual: manualUndoCandidates(batches, activeTombstones, pendingRestore)
+        .map((candidate) => {
+          const verified = undoableTombstonesOf(session, candidate.restorableSeqs, pendingRestore, activeTombstones)
+          return verified.length === candidate.restorableCount
+            ? candidate
+            : { ...candidate, restorableCount: verified.length, restorableSeqs: verified }
+        })
+        .filter((candidate) => candidate.restorableCount > 0),
     },
   }
 }
@@ -1190,20 +1313,24 @@ async function autoStatusCommand(ctx, agent, brief) {
 /** `/ctxmgr auto preview` — run the same planner against the current surface. */
 async function autoPreviewCommand(ctx, agent) {
   const session = liveSession(ctx, agent)
-  const base = autoConfigOf(ctx)
+  const base = resolvedAutoConfig(ctx, session)
   const events = await readSurfaceEvents(ctx, session)
-  const open = openStepOf(session)
+  // Use openTurnNumOf (not openStepOf): between step/end and turn/end a turn is
+  // still open even though no step is currently running, and must not be
+  // counted as a finished tool turn (nor its results offered as candidates).
+  const openTurn = openTurnNumOf(session)
   let maxTurn = 0
   for (const event of events) {
     if (Number.isSafeInteger(event?.data?.turn)) maxTurn = Math.max(maxTurn, event.data.turn)
   }
-  const currentTurn = open !== undefined ? open.turn : maxTurn + 1
+  const currentTurn = openTurn !== undefined ? openTurn : maxTurn + 1
   const plan = planAutoPrune(events, {
     currentTurn,
     config: { ...base, enabled: true },
     toolNames: sessionIndex(session).toolNames,
     pinnedCallIds: autoPinnedCallIds(session, events),
   })
+  plan.maxPerPass = AUTO_MAX_PER_PASS
   return { text: formatAutoPreview(plan, base), plan }
 }
 
@@ -1211,13 +1338,40 @@ async function autoPreviewCommand(ctx, agent) {
 function setAutoEnabled(ctx, agent, enabled) {
   const session = liveSession(ctx, agent)
   appendPluginRecord(session, AUTO_SETTING_TYPE, { enabled })
+  const effective = resolvedAutoConfig(ctx, session)
   const info = autoStatusInfo(ctx, session)
   return {
     text: enabled
-      ? `本会话已开启自动清理（${autoRuleSummary(autoConfigOf(ctx))}）；下一次请求开始时生效。${formatAutoBrief(info)}`
+      ? `本会话已开启自动清理（${autoRuleSummary(effective)}）；下一次请求开始时生效。${formatAutoBrief(info)}`
       : `本会话已关闭自动清理；下一次请求起不再清理（已清理的占位符保持原样，可用 /ctxmgr auto undo 恢复）。${formatAutoBrief(info)}`,
     enabled,
   }
+}
+
+/** Clear the session-level enabled override so the session follows the global config again. */
+function resetAutoEnabled(ctx, agent) {
+  const session = liveSession(ctx, agent)
+  appendPluginRecord(session, AUTO_SETTING_TYPE, { enabledReset: true })
+  const effective = resolvedAutoConfig(ctx, session)
+  return {
+    text: `本会话自动清理开关已恢复跟随全局默认（当前${effective.enabled ? '开启' : '关闭'}）。${formatAutoBrief(autoStatusInfo(ctx, session))}`,
+  }
+}
+
+/** `/ctxmgr auto turns <0-50|default>` — durable per-session keepRecentTurns override. */
+function setAutoTurns(ctx, agent, value) {
+  const session = liveSession(ctx, agent)
+  if (value === null) {
+    appendPluginRecord(session, AUTO_SETTING_TYPE, { keepRecentTurns: null })
+    const effective = resolvedAutoConfig(ctx, session)
+    return { text: `本会话保留轮数已恢复跟随全局默认（当前 ${effective.keepRecentTurns} 个有工具结果的轮次）。${formatAutoBrief(autoStatusInfo(ctx, session))}` }
+  }
+  appendPluginRecord(session, AUTO_SETTING_TYPE, { keepRecentTurns: value })
+  const info = autoStatusInfo(ctx, session)
+  const turnsNote = value === 0
+    ? '保留 0 个已结束工具轮：刚结束的有工具结果轮在下一次请求也会纳入清理'
+    : `保留最近 ${value} 个有工具结果的已结束轮次（纯文字/空轮不占名额）`
+  return { text: `本会话已设定保留 ${value} 轮：${turnsNote}，下一次请求开始时生效。${formatAutoBrief(info)}` }
 }
 
 /** Shared dispatcher for `/ctxmgr auto …` and the top-level `/autoprune*` shortcuts. */
@@ -1228,9 +1382,11 @@ async function runAutoSubcommand(ctx, agent, parsed) {
     if (parsed.op === 'auto-preview') return { kind: 'success', text: (await autoPreviewCommand(ctx, agent)).text }
     if (parsed.op === 'auto-on') return { kind: 'success', text: setAutoEnabled(ctx, agent, true).text }
     if (parsed.op === 'auto-off') return { kind: 'success', text: setAutoEnabled(ctx, agent, false).text }
+    if (parsed.op === 'auto-follow') return { kind: 'success', text: resetAutoEnabled(ctx, agent).text }
+    if (parsed.op === 'auto-turns') return { kind: 'success', text: setAutoTurns(ctx, agent, parsed.turns).text }
     if (parsed.op === 'auto-toggle') {
       const session = liveSession(ctx, agent)
-      const next = !autoResolvedEnabled(session, autoConfigOf(ctx))
+      const next = !resolvedAutoConfig(ctx, session).enabled
       return { kind: 'success', text: setAutoEnabled(ctx, agent, next).text }
     }
     if (parsed.op === 'auto-undo') return { kind: 'success', text: (await undoAutoBatch(ctx, agent)).text }
@@ -1326,11 +1482,11 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
       }
       throw new Error('这条消息不支持单独删除。')
     }
-    const group = plan.runs.flatMap((run) => run.seqs)
-    assertUnpinned(session, group)
-    const expectedSeqs = group.filter((member) => !affected.has(member))
-    for (const member of group) affected.add(member)
-    targets.push({ seq, plan, expectedSeqs })
+    const groupSeqs = plan.runs.flatMap((run) => run.seqs)
+    assertUnpinned(session, groupSeqs)
+    const expectedSeqs = groupSeqs.filter((member) => !affected.has(member))
+    for (const member of groupSeqs) affected.add(member)
+    targets.push({ seq, plan, expectedSeqs, groupSeqs })
   }
   if (targets.length === 0) throw new Error('选中的消息都已不在当前模型上下文中。')
   if (options.expectedSeqs && (options.expectedSeqs.length !== affected.size
@@ -1387,7 +1543,7 @@ async function deleteMessages(ctx, agent, seqs, options = {}) {
     // Keep "clean" in the pending record so replay can record the batch with the
     // operation the user actually ran, not a generic delete.
     appendPending(session, opName === 'clean' ? 'clean' : 'delete', target.seq, batchId,
-      opName === 'clean' ? { expectedSeqs: target.expectedSeqs } : undefined)
+      opName === 'clean' ? { expectedSeqs: target.expectedSeqs, groupSeqs: target.groupSeqs } : undefined)
     queuedTargets.add(target.seq)
     for (const seq of target.expectedSeqs) enqueued.add(seq)
     added += 1
@@ -1509,6 +1665,11 @@ async function restoreMessages(ctx, agent, tombstoneSeqs, options = {}) {
     if (plan.kind === 'user' && !checkpoint) instant.push(seq)
     else queued.push(seq)
   }
+  // Pre-flight BEFORE any side effect (instant restores or pending records) so
+  // a mixed batch without an agent request scope never lands half-applied.
+  if (queued.length > 0 && !ensureAgentListener(ctx, agent)) {
+    throw new Error('当前会话没有可用的 Agent 请求作用域，无法排队恢复；请重试。')
+  }
   for (const seq of instant) {
     // The user branch of restoreOne appends `user/message` with a surface
     // replacement and reads no turn/step, so undefined coordinates are safe.
@@ -1541,9 +1702,6 @@ async function restoreMessages(ctx, agent, tombstoneSeqs, options = {}) {
     queuedTargets.add(seq)
     added += 1
   }
-  if (!ensureAgentListener(ctx, agent)) {
-    throw new Error('当前会话没有可用的 Agent 请求作用域，无法排队恢复；请重试。')
-  }
   if (instant.length > 0) {
     // Mixed batch: report the two halves separately. The instant half already
     // landed above, so it must never be described as "已在队列中".
@@ -1574,12 +1732,13 @@ async function listTurns(ctx, agent) {
   const events = await readSurfaceEvents(ctx, session)
   const bySeq = new Map(session.snapshotEvents().map((event) => [event.seq, event]))
   const open = openStepOf(session)
+  const openTurnNum = openTurnNumOf(session)
   const tokensBySeq = buildTokensBySeq(ctx, session)
   const items = itemsFromSurface(events, tokensBySeq)
   const turns = addTurnTokens(
     turnsFromSurface(events, bySeq).map((turn) => ({
       ...turn,
-      inProgress: open !== undefined && turn.seqs.some((seq) => seq >= open.startSeq),
+      inProgress: openTurnNum !== undefined && turn.turn === openTurnNum,
     })),
     items,
   )
@@ -1660,15 +1819,15 @@ async function deleteTurns(ctx, agent, turnNums, options = {}) {
   const queued = new Set(durableQueue(ctx, session)
     .filter((entry) => entry.op === 'delete-turn')
     .map((entry) => entry.targetSeq))
+  if (!ensureAgentListener(ctx, agent)) {
+    throw new Error('当前会话没有可用的 Agent 请求作用域，无法排队删除；请重试。')
+  }
   let added = 0
   for (const turn of targets) {
     if (queued.has(turn.turn)) continue
     appendPending(session, 'delete-turn', turn.turn, batchId)
     queued.add(turn.turn)
     added += 1
-  }
-  if (!ensureAgentListener(ctx, agent)) {
-    throw new Error('当前会话没有可用的 Agent 请求作用域，无法排队删除；请重试。')
   }
   return {
     text: added === 0
@@ -1688,15 +1847,17 @@ async function deleteTurns(ctx, agent, turnNums, options = {}) {
  * and text at the tail). Tombstones already on the surface stay untouched.
  * @returns the number of messages removed, or null when none remain.
  */
-function deleteTurnNow(session, turnNum, curTurn, curStep, batchId = undefined) {
+function deleteTurnNow(session, turnNum, curTurn, curStep, batchId = undefined, options = {}) {
   const bySeq = new Map(session.snapshotEvents().map((event) => [event.seq, event]))
   const events = surfaceEventsSync(session)
   const turn = turnsFromSurface(events, bySeq)
     .find((entry) => entry.turn === turnNum)
   if (turn === undefined || turn.seqs.length === 0) return null
-  assertTurnTargetsUnpinned(session, events, turn.seqs)
+  if (options.skipPinned !== true) assertTurnTargetsUnpinned(session, events, turn.seqs)
+  const pins = sessionIndex(session).pins
   const planned = new Set()
   const tombstoneSeqs = []
+  const skippedPinned = new Set()
   let count = 0
   for (const seq of turn.seqs) {
     if (planned.has(seq)) continue
@@ -1705,11 +1866,19 @@ function deleteTurnNow(session, turnNum, curTurn, curStep, batchId = undefined) 
     const current = surfaceEventsSync(session)
     const plan = planDeletion(current, seq)
     if (!plan.ok) continue
+    const groupSeqs = plan.runs.flatMap((run) => run.seqs)
+    if (options.skipPinned === true && groupSeqs.some((member) => pins.has(member))) {
+      for (const member of groupSeqs) planned.add(member)
+      for (const member of groupSeqs) if (pins.has(member)) skippedPinned.add(member)
+      continue
+    }
     tombstoneSeqs.push(...appendTombstones(session, plan.runs, curTurn, curStep, batchId))
     for (const index of plan.indices) planned.add(current[index].seq)
     count += plan.count
   }
-  return { count, tombstoneSeqs }
+  // Return a non-null result when groups were skipped due to pins so the caller
+  // can report "all skipped because locked" distinctly from "no content left".
+  return { count, tombstoneSeqs, skippedPinned: [...skippedPinned].sort((a, b) => a - b) }
 }
 
 /** Per-plugin-instance agent listener registries, keyed by plugin ctx. */
@@ -1746,6 +1915,8 @@ function applyQueuedOperations(ctx, agent, turn, step) {
   }
   const freedOfPlan = (plan) => plan.runs.reduce((sum, run) => sum
     + run.seqs.reduce((inner, seq) => inner + (tokensOfSeq.get(seq) ?? 0), 0), 0)
+  const pinSet = () => sessionIndex(session).pins
+  const pinMessage = (blockedSeq) => `目标组含已锁定消息 #${blockedSeq}，已跳过该目标以保护锁定（其余目标照常执行；如需删除请先 /ctxmgr unpin）`
   for (const entry of queue) {
     try {
       if (entry.op === 'delete' || entry.op === 'clean') {
@@ -1754,10 +1925,40 @@ function applyQueuedOperations(ctx, agent, turn, step) {
         const ledgerOp = entry.op === 'clean' ? 'clean' : 'delete'
         const plan = planDeletion(surfaceEventsSync(session), entry.targetSeq)
         const affected = plan.ok ? plan.runs.flatMap((run) => run.seqs) : []
-        if (plan.ok) assertUnpinned(session, affected)
-        if (plan.ok && entry.expectedSeqs && (entry.expectedSeqs.length !== affected.length
-          || entry.expectedSeqs.some((seq, index) => seq !== affected[index]))) {
+        if (plan.ok && affected.some((seq) => pinSet().has(seq))) {
+          const blocked = affected.find((seq) => pinSet().has(seq))
+          const detail = pinMessage(blocked)
+          appendAck(session, entry.recordSeq, 'skipped', detail)
+          appendBatchLedger(session, {
+            batchId: entry.batchId ?? `pending-${entry.recordSeq}`,
+            op: ledgerOp,
+            seqs: [entry.targetSeq],
+            tombstoneSeqs: [],
+            estimatedFreedTokens: 0,
+            result: 'skipped',
+            reason: detail,
+          })
+          continue
+        }
+        // Group stability check: a target's remaining closure may be a subset of
+        // its expected members (an earlier target in the same batch or a manual
+        // edit already removed part of it). Only refuse when a NEW unaccounted
+        // message joined the group or the expected group context vanished.
+        // Note: legacy pre-2.2 clean records only stored `expectedSeqs` (a diff of
+        // newly added members per target, not the full closure) and never
+        // validated it on replay; keep their historical behavior rather than
+        // misclassifying members already covered by a sibling target as new.
+        const expected = Array.isArray(entry.groupSeqs) ? entry.groupSeqs
+          : Array.isArray(entry.expectedSeqs) && entry.op !== 'clean' ? entry.expectedSeqs : undefined
+        const unexpected = expected !== undefined ? affected.filter((seq) => !expected.includes(seq)) : []
+        if (plan.ok && entry.op !== 'clean' && entry.expectedSeqs
+          && (entry.expectedSeqs.length !== affected.length
+            || entry.expectedSeqs.some((seq, index) => seq !== affected[index]))) {
           appendAck(session, entry.recordSeq, 'skipped', '清理组已经变化，请重新预览。')
+          continue
+        }
+        if (plan.ok && entry.op === 'clean' && expected !== undefined && unexpected.length > 0) {
+          appendAck(session, entry.recordSeq, 'skipped', '清理组已并入新消息，请重新预览。')
           continue
         }
         if (!plan.ok) {
@@ -1785,9 +1986,15 @@ function applyQueuedOperations(ctx, agent, turn, step) {
           result: 'applied',
         })
       } else if (entry.op === 'delete-turn') {
-        const done = deleteTurnNow(session, entry.targetSeq, turn, step, entry.batchId)
-        if (done === null) {
-          appendAck(session, entry.recordSeq, 'skipped', `turn #${entry.targetSeq} has no remaining content`)
+        const done = deleteTurnNow(session, entry.targetSeq, turn, step, entry.batchId, { skipPinned: true })
+        const skippedNote = done !== null && Array.isArray(done.skippedPinned) && done.skippedPinned.length > 0
+          ? `；已跳过含锁定消息 #${done.skippedPinned.join('、#')} 的组，如需删除请先解锁`
+          : ''
+        if (done === null || done.tombstoneSeqs.length === 0) {
+          const detail = skippedNote.length > 0
+            ? `turn #${entry.targetSeq} 剩余组均含已锁定消息，本轮未删除任何内容${skippedNote}`
+            : `turn #${entry.targetSeq} has no remaining content`
+          appendAck(session, entry.recordSeq, 'skipped', detail)
           appendBatchLedger(session, {
             batchId: entry.batchId ?? `pending-${entry.recordSeq}`,
             op: 'delete-turn',
@@ -1795,10 +2002,10 @@ function applyQueuedOperations(ctx, agent, turn, step) {
             tombstoneSeqs: [],
             estimatedFreedTokens: 0,
             result: 'skipped',
-            reason: `turn #${entry.targetSeq} has no remaining content`,
+            reason: detail,
           })
         } else {
-          appendAck(session, entry.recordSeq, 'applied')
+          appendAck(session, entry.recordSeq, 'applied', skippedNote.length > 0 ? `部分生效${skippedNote}` : undefined)
           appendBatchLedger(session, {
             batchId: entry.batchId ?? `pending-${entry.recordSeq}`,
             op: 'delete-turn',
@@ -1807,11 +2014,28 @@ function applyQueuedOperations(ctx, agent, turn, step) {
             count: done.count,
             estimatedFreedTokens: tokensByTurn.get(entry.targetSeq) ?? 0,
             result: 'applied',
+            ...skippedNote.length > 0 ? { reason: skippedNote.replace(/^；/, '') } : {},
           })
         }
       } else if (entry.op === 'lighten') {
-        applyLighten(session, entry.targetSeq, entry.mode, entry.batchId ?? `pending-${entry.recordSeq}`)
-        appendAck(session, entry.recordSeq, 'applied')
+        try {
+          applyLighten(session, entry.targetSeq, entry.mode, entry.batchId ?? `pending-${entry.recordSeq}`)
+          appendAck(session, entry.recordSeq, 'applied')
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          const skip = message.includes('已锁定') || IDEMPOTENT_MARKERS.some((m) => message.includes(m))
+          if (!skip) throw error
+          appendAck(session, entry.recordSeq, 'skipped', message)
+          appendBatchLedger(session, {
+            batchId: entry.batchId ?? `pending-${entry.recordSeq}`,
+            op: 'lighten',
+            seqs: [entry.targetSeq],
+            tombstoneSeqs: [],
+            estimatedFreedTokens: 0,
+            result: 'skipped',
+            reason: message,
+          })
+        }
       } else {
         restoreOne(session, entry.targetSeq, turn, step)
         appendAck(session, entry.recordSeq, 'applied')
@@ -1831,7 +2055,8 @@ function applyQueuedOperations(ctx, agent, turn, step) {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      const result = IDEMPOTENT_MARKERS.some((marker) => message.includes(marker)) ? 'skipped' : 'failed'
+      const lockRefusal = message.includes('已锁定')
+      const result = lockRefusal || IDEMPOTENT_MARKERS.some((marker) => message.includes(marker)) ? 'skipped' : 'failed'
       appendAck(session, entry.recordSeq, result, message)
       if (result === 'failed') {
         ctx.logger?.warn?.(`context-manager: queued ${entry.op} ${entry.targetSeq} failed: ${message}`)
@@ -1889,15 +2114,26 @@ function parseCommand(rawInput) {
     return parts.length === 1 ? { op: 'ui-status' } : { op: 'invalid', reason: 'ui-status 不接受参数。' }
   }
   if (head === 'auto') {
-    const rest = text.slice(head.length).trim().toLowerCase()
-    if (rest === '' || rest === 'status') return { op: 'auto-status' }
-    if (rest === 'brief') return { op: 'auto-brief' }
-    if (rest === 'preview' || rest === 'dry-run' || rest === 'dryrun') return { op: 'auto-preview' }
-    if (rest === 'on' || rest === 'enable') return { op: 'auto-on' }
-    if (rest === 'off' || rest === 'disable') return { op: 'auto-off' }
-    if (rest === 'toggle') return { op: 'auto-toggle' }
-    if (rest === 'undo' || rest === 'restore') return { op: 'auto-undo' }
-    return { op: 'invalid', reason: `auto 不认识的子命令 “${parts[1] ?? ''}”。可用：status | preview | on | off | undo。` }
+    const rest = text.slice(head.length).trim()
+    const lower = rest.toLowerCase()
+    if (lower === '' || lower === 'status') return { op: 'auto-status' }
+    if (lower === 'brief') return { op: 'auto-brief' }
+    if (lower === 'preview' || lower === 'dry-run' || lower === 'dryrun') return { op: 'auto-preview' }
+    if (lower === 'on' || lower === 'enable') return { op: 'auto-on' }
+    if (lower === 'off' || lower === 'disable') return { op: 'auto-off' }
+    if (lower === 'toggle') return { op: 'auto-toggle' }
+    if (lower === 'follow' || lower === 'default' || lower === 'reset') return { op: 'auto-follow' }
+    if (lower === 'undo' || lower === 'restore') return { op: 'auto-undo' }
+    const turnsMatch = /^turns\s+(.+)$/.exec(rest)
+    if (turnsMatch !== null) {
+      const arg = turnsMatch[1].trim().toLowerCase()
+      if (arg === 'default' || arg === 'follow' || arg === 'reset') return { op: 'auto-turns', turns: null }
+      if (!/^\d+$/.test(arg)) return { op: 'invalid', reason: 'auto turns 需要 0..50 的整数，或 default 恢复默认。' }
+      const turns = Number(arg)
+      if (!isValidKeepRecentTurns(turns)) return { op: 'invalid', reason: 'auto turns 的保留轮数需在 0..50 之间。' }
+      return { op: 'auto-turns', turns }
+    }
+    return { op: 'invalid', reason: `auto 不认识的子命令 “${parts[1] ?? ''}”。可用：status | preview | on | off | follow | turns <0-50|default> | undo。` }
   }
   if (head === 'clean') {
     const rest = text.slice(head.length).trim()
@@ -2024,38 +2260,43 @@ export function apply(ctx, config) {
     stampSessionSettings(createdSession)
   })
 
-  const command = ctx.commands.register({
-    name: 'ctxmgr',
-    description: '列出、批量删除或恢复当前会话中的单条消息，并按轮删除整轮对话，支持按 token 预算自动清理、可选的后台自动清理旧工具结果（仅移出/恢复/占位模型上下文，保留原始日志）。',
-    input: { hint: 'list | turns | delete <序号,...> | deleteturn <轮号,...> | clean <目标tokens> [--dry-run] [--strategy space|balanced|cache] | recommend | pin <序号,...> | unpin <序号,...> | pins | lighten <序号> [metadata|head|edges] | compact <起序号> <止序号> | batches | undo-batch [batchId] | restore <记录序号,...> | auto [status|preview|on|off|undo] | ui-status' },
-    recordInput: false,
-    async handler(invocation) {
+  /**
+   * Shared command body executed by both the `/ctxmgr` slash command and the
+   * panel's direct HTTP API (`POST /api/ctxmgr.panel`).
+   *
+   * Calling this directly from the panel never passes through
+   * `ctx.commands.execute`, so read-only queries and panel actions never append
+   * `command/run` / `command/done` lifecycle records (which the chat renders as
+   * command cards on every tab).
+   */
+  const executeRaw = async (agent, rawInput) => {
       try {
-        const parsed = parseCommand(invocation.rawInput)
+        const parsed = parseCommand(rawInput)
         if (typeof parsed.op === 'string' && parsed.op.startsWith('auto-')) {
-          return runAutoSubcommand(ctx, invocation.agent, parsed)
+          return runAutoSubcommand(ctx, agent, parsed)
         }
         if (parsed.op === 'ui-status') {
-          return { kind: 'success', text: JSON.stringify(uiStatusInfo(ctx, liveSession(ctx, invocation.agent))) }
+          const info = uiStatusInfo(ctx, liveSession(ctx, agent))
+          return { kind: 'success', text: JSON.stringify(info), data: info }
         }
         if (parsed.op === 'list') {
-          const result = await listMessages(ctx, invocation.agent)
+          const result = await listMessages(ctx, agent)
           return { kind: 'success', text: result.text }
         }
         if (parsed.op === 'list-turns') {
-          const result = await listTurns(ctx, invocation.agent)
+          const result = await listTurns(ctx, agent)
           return { kind: 'success', text: result.text }
         }
         if (parsed.op === 'delete') {
-          const result = await deleteMessages(ctx, invocation.agent, parsed.seqs)
+          const result = await deleteMessages(ctx, agent, parsed.seqs)
           return { kind: 'success', text: result.text }
         }
         if (parsed.op === 'delete-turns') {
-          const result = await deleteTurns(ctx, invocation.agent, parsed.seqs)
+          const result = await deleteTurns(ctx, agent, parsed.seqs)
           return { kind: 'success', text: result.text }
         }
         if (parsed.op === 'clean') {
-          const result = await cleanMessages(ctx, invocation.agent, parsed.targetTokens, {
+          const result = await cleanMessages(ctx, agent, parsed.targetTokens, {
             dryRun: parsed.dryRun === true,
             minCandidateTokens: parsed.minCandidateTokens,
             protectRecent: parsed.protectRecent,
@@ -2064,31 +2305,89 @@ export function apply(ctx, config) {
           })
           return { kind: 'success', text: result.text }
         }
-        if (parsed.op === 'recommend') return { kind: 'success', ...recommendMessages(ctx, invocation.agent) }
+        if (parsed.op === 'recommend') return { kind: 'success', ...recommendMessages(ctx, agent) }
         if (parsed.op === 'pins' || parsed.op === 'pin' || parsed.op === 'unpin') {
-          return { kind: 'success', ...pinMessages(ctx, invocation.agent, parsed.seqs, parsed.op === 'pins' ? undefined : parsed.op === 'pin') }
+          const result = pinMessages(ctx, agent, parsed.seqs, parsed.op === 'pins' ? undefined : parsed.op === 'pin')
+          if (parsed.op === 'pins') {
+            const seqs = result.text.match(/\npins:((?:\d+(?:,\d+)*)?)$/m)?.[1]
+            return { kind: 'success', text: result.text, seqs: seqs === undefined || seqs === '' ? [] : seqs.split(',').map(Number) }
+          }
+          return { kind: 'success', ...result }
         }
-        if (parsed.op === 'lighten') return { kind: 'success', ...lightenMessage(ctx, invocation.agent, parsed.seq, parsed.mode) }
+        if (parsed.op === 'lighten') return { kind: 'success', ...lightenMessage(ctx, agent, parsed.seq, parsed.mode) }
         if (parsed.op === 'compact') {
-          const result = await compactSelection(ctx, invocation.agent, parsed.start, parsed.end)
+          const result = await compactSelection(ctx, agent, parsed.start, parsed.end)
           return { kind: 'success', text: result.text }
         }
         if (parsed.op === 'batches') {
-          const result = await listBatches(ctx, invocation.agent)
+          const result = await listBatches(ctx, agent)
           return { kind: 'success', text: result.text }
         }
         if (parsed.op === 'undo-batch') {
-          const result = await undoBatch(ctx, invocation.agent, parsed.batchId)
+          const result = await undoBatch(ctx, agent, parsed.batchId)
           return { kind: 'success', text: result.text }
         }
         if (parsed.op === 'restore') {
-          const result = await restoreMessages(ctx, invocation.agent, parsed.seqs)
+          const result = await restoreMessages(ctx, agent, parsed.seqs)
           return { kind: 'success', text: result.text }
         }
         return { kind: 'error', text: `${parsed.reason} 用法：/ctxmgr list | /ctxmgr turns | /ctxmgr delete <序号,...> | /ctxmgr deleteturn <轮号,...> | /ctxmgr clean <目标tokens> [--dry-run] [--min n] [--protect n] | /ctxmgr compact <起序号> <止序号> | /ctxmgr batches | /ctxmgr undo-batch [batchId] | /ctxmgr restore <删除记录序号,...> | /ctxmgr auto [status|preview|on|off|undo]` }
       } catch (error) {
         return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
       }
+  }
+
+  // Direct panel API: authenticated by the Host connection layer, writes no
+  // command/run or command/done lifecycle events into the session log.
+  // Bind through ctx.inject so registration waits for the connection provider
+  // fiber to become active even if this plugin starts earlier.
+  const PANEL_API_PATH = '/api/ctxmgr.panel'
+  const registerPanelRoute = (scope) => {
+    const connection = scope?.connection ?? (typeof ctx.get === 'function' ? ctx.get('connection') : undefined)
+    if (connection === undefined || connection.fetch === undefined || typeof connection.fetch.register !== 'function') {
+      ctx.logger?.warn?.('context-manager: connection.fetch.register unavailable; panel uses slash-command fallback for writes and local state for reads')
+      return
+    }
+    scope?.effect?.(() => connection.fetch.register({
+      path: PANEL_API_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const jsonHeaders = { 'content-type': 'application/json', 'cache-control': 'no-store' }
+        try {
+          const contentLength = Number(request.headers.get('content-length') ?? '0')
+          if (Number.isFinite(contentLength) && contentLength > 65536) {
+            return new Response(JSON.stringify({ kind: 'error', text: 'Request body too large.' }), { status: 413, headers: jsonHeaders })
+          }
+          const body = await request.json()
+          const sessionId = body !== null && typeof body === 'object' ? body.sessionId : undefined
+          const line = body !== null && typeof body === 'object' ? body.line : undefined
+          if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 128
+            || typeof line !== 'string' || line.length === 0 || line.length > 4096) {
+            return new Response(JSON.stringify({ kind: 'error', text: 'Invalid panel request.' }), { status: 400, headers: jsonHeaders })
+          }
+          if (ctx.sessions.get(sessionId) === undefined) {
+            return new Response(JSON.stringify({ kind: 'error', text: '当前会话未处于运行状态。' }), { status: 404, headers: jsonHeaders })
+          }
+          const agent = ctx.agents.get(sessionId) ?? { id: sessionId }
+          const result = await executeRaw(agent, line.replace(/^\s*(?:\/ctxmgr\b)?\s*/, ''))
+          return new Response(JSON.stringify(result), { status: 200, headers: jsonHeaders })
+        } catch (error) {
+          return new Response(JSON.stringify({ kind: 'error', text: error instanceof Error ? error.message : String(error) }), { status: 400, headers: jsonHeaders })
+        }
+      },
+    }), 'context-manager: panel direct API')
+  }
+  if (typeof ctx.inject === 'function') ctx.inject(['connection'], registerPanelRoute)
+  else registerPanelRoute(ctx)
+
+  const command = ctx.commands.register({
+    name: 'ctxmgr',
+    description: '列出、批量删除或恢复当前会话中的单条消息，并按轮删除整轮对话，支持按 token 预算自动清理、可选的后台自动清理旧工具结果（仅移出/恢复/占位模型上下文，保留原始日志）。',
+    input: { hint: 'list | turns | delete <序号,...> | deleteturn <轮号,...> | clean <目标tokens> [--dry-run] [--strategy space|balanced|cache] | recommend | pin <序号,...> | unpin <序号,...> | pins | lighten <序号> [metadata|head|edges] | compact <起序号> <止序号> | batches | undo-batch [batchId] | restore <记录序号,...> | auto [status|preview|on|off|follow|turns <0-50|default>|undo] | ui-status' },
+    recordInput: false,
+    async handler(invocation) {
+      return executeRaw(invocation.agent, invocation.rawInput)
     },
   })
 

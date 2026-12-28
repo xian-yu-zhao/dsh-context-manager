@@ -4,9 +4,9 @@ A DSH (DeepSeek Harness) plugin that adds a **Context manager** entry to the ses
 
 *[中文 README](https://github.com/xian-yu-zhao/dsh-context-manager/blob/main/README.md)*
 
-- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `1.12.0` · License: MIT
+- Package: `@xian-yu-zhao/dsh-context-manager` · Version: `2.2.0` · License: MIT
 - Type: Cordis bundle (Host half + Web Client half), plain JavaScript, **no build step, no third-party dependencies**
-- Compatible with DSH `0.2.1-rc.2` and above (`0.2.2-rc.5` verified for 1.12.0; 2.0.0 UI verified on `0.3.0-rc.5`)
+- Compatible with DSH `0.2.1-rc.2` and above (automated tests, Electron schema checks and headless UI rendering verified on `0.4.0-rc.1` for 2.2.0; full Chinese documentation is in [README.md](README.md) and [docs/DETAIL.zh.md](docs/DETAIL.zh.md))
 
 > ⭐ **If it helps, a star is nice.**
 
@@ -18,9 +18,9 @@ Long sessions accumulate error logs, pasted code, failed instructions, verbose t
 
 | Source | `target` value | Notes |
 |--------|----------------|-------|
-| npm (primary) | `@xian-yu-zhao/dsh-context-manager@1.12.0` | Published with `access: public`; omit the version to take `latest` |
+| npm (primary) | `@xian-yu-zhao/dsh-context-manager@2.2.0` | Published with `access: public`; omit the version to take `latest` |
 | GitHub | `github:xian-yu-zhao/dsh-context-manager` | Same code from the repo; use when the registry is unreachable |
-| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-1.12.0.tgz` | Release asset / `npm pack` |
+| Local tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-2.2.0.tgz` | Release asset / `npm pack` |
 | Local dir | `link:C:\path\to\dsh-context-manager` | Dev install; reinstall to pick up Host edits |
 
 Refresh the Web page (F5) or restart after installing — a list icon appears on the right of the session title bar. Migrating from the deprecated `dsh-message-manager` (1.5.0) or the unscoped `dsh-context-manager` (≤1.7.4):
@@ -28,7 +28,7 @@ Refresh the Web page (F5) or restart after installing — a list icon appears on
 ```text
 plugin_manager remove_bundle target=dsh-message-manager
 plugin_manager remove_bundle target=dsh-context-manager
-plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@1.12.0
+plugin_manager install_bundle target=@xian-yu-zhao/dsh-context-manager@2.2.0
 ```
 
 The bundle id stays `include:context-manager` and the session log format is unchanged, so old tombstones (`kind: message-manager`) and queued records (`plugin:message-manager/pending` / `ack`) are read as before — no log cleanup needed. The unscoped `dsh-context-manager` is deprecated on npm in favour of the scoped package, which is the canonical release line (`latest` tracks the current version; npm forbids republishing a version, so fixes always ship under a new number). All sources install the same bundle — pick one, do not install twice.
@@ -81,15 +81,17 @@ The model may call `context_manager`; `action` ∈ `list` / `list-turns` / `dele
 | `/ctxmgr compact <start> <end>` | Local compaction via official `ctx.compaction.compactRegion` |
 | `/ctxmgr batches` | Audit ledger, one row per batch (aliases `ledger` / `audit`) |
 | `/ctxmgr undo-batch [batchId]` | Undo latest / a specific batch (alias `undo-last`) |
-| `/ctxmgr auto [status\|brief\|preview\|on\|off\|undo]` | Auto-prune: status, brief, preview, per-session override, restore latest auto batch |
+| `/ctxmgr auto [status\|brief\|preview\|on\|off\|follow\|turns <0-50\|default>\|undo]` | Auto-prune: status, brief, preview, per-session switch and keep-turns override, restore latest auto batch |
 
 Tool parameters: `seqs`, `start` / `end` (`compact`), `targetTokens`, `minCandidateTokens` (default `100`), `protectRecent` (default `3`), `dryRun` (`clean`: preview only), `batchId` (prefix match for `undo-batch`). `--dry-run` (aliases `-d` / `dryrun` / `预览`), `--min` and `--protect` map to `dryRun`, `minCandidateTokens` and `protectRecent`.
 
 **Dialog**: title-bar list icon → **Context manager**. Preview and run a cleanup, review current or pending changes, and restore deleted items. Use **Undo this change** for the batch just applied, or pick a specific batch under **Undoable manual batches**. A pending cleanup must apply before it can be undone. Deletion affects **later model requests** only.
 
+Since 2.2.0: turns containing a pinned message (by deletion closure) have their checkbox and delete button disabled and are excluded from Select All; only a genuinely open turn is labelled in-progress (`openTurn`); undoing a batch hides tombstones already queued for restore from undo candidates so they cannot be submitted twice, and if a queued restore partially fails or is skipped by a new pin, the remaining tombstones automatically become undoable again without ever restoring an already-restored item twice. Panel reads and actions use a dedicated authenticated HTTP endpoint `POST /api/ctxmgr.panel` (`ctx.connection.fetch.register`) that runs the exact same logic as `/ctxmgr` without writing `command/run` / `command/done` command cards into the chat. Read-only queries never fall back to slash commands when the route is unavailable; mutations fall back only on a route-miss 404 and never retry across transports after a response or network error.
+
 ## Auto-prune (quiet, on by default)
 
-**On by default.** Disable globally with `autoPrune.enabled: false` in the patch, or per session with `/ctxmgr auto off` / `/autoprune_off`. Open **Auto-prune** in the dialog to see the session setting, preview the next turn, or restore the displayed batch. Viewing the panel does not toggle the setting; turning it off does not restore old results. Auto-prune changes only `message.content`, so tool-call pairing, metadata, and the append-only original stay intact. The panel and `auto status` show the source turn separately from the turn and step in which pruning actually occurred; legacy records without these coordinates are marked accordingly.
+**On by default.** Disable globally with `autoPrune.enabled: false` in the patch, or per session with `/ctxmgr auto off` / `/autoprune_off`. Since 2.2.0 `keepRecentTurns` counts only finished turns (`turn < currentTurn`) that still have a `tool/result` on the surface (including existing placeholders); text-only, empty and aborted turns do not take slots, and already-pruned turns still hold their slot so the window never slides forward. `keepRecentTurns: 0` allows pruning a just-finished tool turn on the very next request. Open **Auto-prune** in the dialog to see the session setting, preview the next turn, or restore the displayed batch. Viewing the panel does not toggle the setting; turning it off does not restore old results. Auto-prune changes only `message.content`, so tool-call pairing, metadata, and the append-only original stay intact. The panel and `auto status` show the source turn separately from the turn and step in which pruning actually occurred; legacy records without these coordinates are marked accordingly.
 
 ```yaml
 # profile cordis.patch.yml
@@ -97,7 +99,7 @@ Tool parameters: `seqs`, `start` / `end` (`compact`), `targetTokens`, `minCandid
   config:
     autoPrune:
       enabled: true               # on by default; false disables globally
-      keepRecentTurns: 1          # keep the last completed turn intact
+      keepRecentTurns: 1          # keep the last completed tool-bearing turn(s) intact
       minChars: 1000              # shorter results are never touched
       preserveErrors: true
       preserveNonText: true       # results with image/non-text blocks are skipped
@@ -105,7 +107,7 @@ Tool parameters: `seqs`, `start` / `end` (`compact`), `targetTokens`, `minCandid
       placeholderPreviewChars: 80 # head preview echoed in the placeholder
 ```
 
-Commands: `/ctxmgr auto status | brief | preview | on | off | undo`. DSH's command registry is flat, so the common actions also have top-level shortcuts in the `/` menu: `/autoprune` (status, or with `status | preview | on | off | undo`), `/autoprune_on`, `/autoprune_off`, `/autoprune_preview`, `/autoprune_undo`. `preview` runs the same planner and changes nothing. `restore <placeholderSeq>` (or `auto undo` / `/autoprune_undo` for the latest auto batch) brings a result back in place and writes a `plugin:context-manager/auto-pin` record keyed by `callId`, so later passes never clear it again. Auto batches use the normal ledger with `op: 'auto-prune'` (unit `条工具结果`); one pass writes **at most 40** placeholders so a first run on a long session never floods a single request — the rest follow on later requests.
+Commands: `/ctxmgr auto status | brief | preview | on | off | follow | turns <0-50|default> | undo` (`turns` sets this session's `keepRecentTurns` — which counts completed turns with tool results, so text-only, aborted or manually-emptied turns do not take slots; `turns default` resets to global config; `follow` resets the on/off switch to global config. The panel's Auto-prune section also exposes these directly.) DSH's command registry is flat, so the common actions also have top-level shortcuts in the `/` menu: `/autoprune` (status, or with `status | preview | on | off | undo`), `/autoprune_on`, `/autoprune_off`, `/autoprune_preview`, `/autoprune_undo`. `preview` runs the same planner and changes nothing. `restore <placeholderSeq>` (or `auto undo` / `/autoprune_undo` for the latest auto batch) brings a result back in place and writes a `plugin:context-manager/auto-pin` record keyed by `callId`, so later passes never clear it again. Auto batches use the normal ledger with `op: 'auto-prune'` (unit `条工具结果`); one pass writes **at most 40** placeholders so a first run on a long session never floods a single request — the rest follow on later requests.
 
 Defaults come from 216 local DSH v4 session logs (84,725 events, 12,787 tool results): tool results are 55.7% of surface text; results under 1000 chars are 63% of calls but only 6.4% of tool-result chars, while results over 1000 chars are 37% of calls and 93.6% of chars; `read` alone is 44.8% of chars. Results carry no `toolName` in the log, so tool names are joined from `tool/call` by `toolCallId`; `skill` is excluded by default because it returns instructions, not data.
 

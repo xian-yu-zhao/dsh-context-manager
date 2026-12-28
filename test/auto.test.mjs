@@ -133,12 +133,14 @@ test('isAutoPlaceholder: recognises string and single-text-block placeholders on
 
 test('planAutoPrune: disabled or no eligible turn returns nothing', () => {
   const events = [call(1, 1, 'c1', 'read'), result(2, 1, 'c1', big(2000))]
-  assert.deepEqual(planAutoPrune(events, { currentTurn: 3, config: { ...cfg(), enabled: false } }), { targetMaxTurn: -1, candidates: [] })
+  assert.deepEqual(planAutoPrune(events, { currentTurn: 3, config: { ...cfg(), enabled: false } }), {
+    targetMaxTurn: -1, protectedTurns: [], cutoffTurn: -1, candidates: [],
+  })
   assert.deepEqual(planAutoPrune(events, { currentTurn: 2, config: cfg({ keepRecentTurns: 1 }) }).candidates, [],
-    'turn 2 request still keeps turn 1 (target = 2 - 1 - 1 = 0)')
+    'turn 2 request still keeps turn 1 (the only finished tool-bearing turn so far)')
 })
 
-test('planAutoPrune: keepRecentTurns boundary — keep=1 at turn 3 prunes turn 1 only', () => {
+test('planAutoPrune: keepRecentTurns boundary — keep=1 at turn 4 prunes turns 1 and 2 only', () => {
   const events = [
     call(1, 1, 'c1', 'read'), result(2, 1, 'c1', big(2000)),
     call(3, 2, 'c2', 'pwsh'), result(4, 2, 'c2', big(2000)),
@@ -149,7 +151,8 @@ test('planAutoPrune: keepRecentTurns boundary — keep=1 at turn 3 prunes turn 1
     config: cfg({ keepRecentTurns: 1, minChars: 1000 }),
     toolNames: collectToolNames(events),
   })
-  assert.equal(plan.targetMaxTurn, 2, '4 - 1 - 1 = 2: turn 2 is the newest eligible, turn 3 is kept')
+  assert.equal(plan.targetMaxTurn, 2, 'cutoff is protected turn 3, so turn 2 is the newest eligible')
+  assert.deepEqual(plan.protectedTurns, [3])
   assert.deepEqual(plan.candidates.map((item) => item.seq), [2, 4])
   assert.deepEqual(plan.candidates.map((item) => item.tool), ['read', 'pwsh'])
   assert.ok(plan.candidates[0].placeholderText.includes('turn 1 · read · 2000 chars'))
@@ -170,6 +173,30 @@ test('planAutoPrune: keepRecentTurns=0 clears the completed turn at the next tur
   })
   assert.equal(plan.targetMaxTurn, 2)
   assert.deepEqual(plan.candidates.map((item) => item.seq), [2, 4])
+})
+
+test('planAutoPrune (option B): pure-chat, empty/aborted and manually-cleared turns do not occupy keep slots', () => {
+  // Turn 1 and turn 3 have tool results; turn 2 is pure chat and turn 4 aborted before any tool result.
+  const events = [
+    call(1, 1, 'c1', 'read'), result(2, 1, 'c1', big(2000)),
+    { seq: 3, type: 'assistant/message', data: { turn: 2, step: 0 } },
+    call(4, 3, 'c3', 'grep'), result(5, 3, 'c3', big(2000)),
+    { seq: 6, type: 'user/message', data: { turn: 4, step: 0 } },
+  ]
+  const keepOne = planAutoPrune(events, {
+    currentTurn: 5, config: cfg({ keepRecentTurns: 1, minChars: 1000 }), toolNames: collectToolNames(events),
+  })
+  assert.deepEqual(keepOne.protectedTurns, [3], 'turn 3 is the newest tool-bearing turn; empty turn 4 does not displace it')
+  assert.deepEqual(keepOne.candidates.map((item) => item.seq), [2])
+
+  // Once turn 3 is pruned into placeholders, it must still count as a protected turn so the
+  // window never slides onto the next tool-bearing turn by itself.
+  const placeholderTurn3 = result(20, 3, 'c3', textBlock(`${AUTO_PLACEHOLDER_PREFIX} · turn 3 · grep · 2000 chars ≈ 500 tok]`))
+  const afterPass = planAutoPrune([...events.filter((e) => e.seq !== 5), placeholderTurn3], {
+    currentTurn: 5, config: cfg({ keepRecentTurns: 1, minChars: 1000 }), toolNames: collectToolNames(events),
+  })
+  assert.deepEqual(afterPass.protectedTurns, [3], 'placeholders keep their turn inside the window')
+  assert.deepEqual(afterPass.candidates.map((item) => item.seq), [2], 'turn 1 is outside the window and not yet pruned; protected turn 3 stays untouched')
 })
 
 test('planAutoPrune: maxCandidates bounds one pass and leaves the rest for later requests', () => {
@@ -254,8 +281,8 @@ test('formatAutoBrief / formatAutoStatus: quiet one-liner and detailed on-demand
   const config = autoPruneConfig({})
   assert.equal(formatAutoBrief({ enabled: false, config }), '自动清理：关')
   const brief = formatAutoBrief({ enabled: true, config, count: 3, freedTokens: 4567 })
-  assert.equal(brief, '自动清理：开 · 留 1 轮 · ≥1000 字 · 已清 3 条 ≈4,567 tok')
-  assert.equal(formatAutoBrief({ enabled: true, config }), '自动清理：开 · 留 1 轮 · ≥1000 字')
+  assert.equal(brief, '自动清理：开 · 留 1 个有工具结果的轮 · ≥1000 字 · 已清 3 条 ≈4,567 tok')
+  assert.equal(formatAutoBrief({ enabled: true, config }), '自动清理：开 · 留 1 个有工具结果的轮 · ≥1000 字')
   const off = formatAutoStatus({ enabled: false, config })
   assert.ok(off.includes('自动清理：关'), off)
   assert.ok(off.includes('/ctxmgr auto on'), off)
@@ -265,14 +292,15 @@ test('formatAutoBrief / formatAutoStatus: quiet one-liner and detailed on-demand
     override: true,
     count: 2,
     freedTokens: 2500,
-    pins: 1,
+    lockedCount: 1,
+    restoredProtectedCount: 0,
     recent: [
       { placeholderSeq: 41, turn: 2, tool: 'read', charsBefore: 12000, freedTokens: 1800 },
       { placeholderSeq: 42, turn: 2, appliedTurn: 3, appliedStep: 1, tool: 'pwsh', charsBefore: 4000, freedTokens: 700 },
     ],
   })
   assert.ok(on.includes('本会话覆盖了补丁默认值'), on)
-  assert.ok(on.includes('已固定跳过 1 条'), on)
+  assert.ok(on.includes('手动锁定 1 条、恢复保护 0 个工具调用'), on)
   assert.ok(on.includes('#41 · 原 turn 2 → 清理时 turn/step 未知（旧记录未记） · read · 12000 chars ≈1800 tok'), on)
   assert.ok(on.includes('#42 · 原 turn 2 → 清理时 turn 3 step 1 · pwsh · 4000 chars ≈700 tok'), on)
   assert.ok(on.includes('/ctxmgr auto preview'), on)
@@ -290,10 +318,16 @@ test('formatAutoPreview: lists candidates with seq/tool/size and explains an emp
     })),
   }
   const out = formatAutoPreview(plan, config)
-  assert.ok(out.includes('下一轮将清理 17 条工具结果'), out)
-  assert.ok(out.includes('#1 turn 1 · read · 2000 chars → 占位符 ≈450 tok'), out)
-  assert.ok(out.includes('…另 2 条未展开'), out)
+  assert.ok(out.includes('符合条件的候选共 17 条'), out)
+  assert.ok(out.includes('单次请求最多清理 40 条') === false, '17 items fit in one 40-item pass')
+  assert.ok(out.includes('下一轮请求将清理这 17 条'), out)
+  assert.ok(out.includes('#1 turn 1 · read · 原文 2000 字 → 约省 450 tok'), out)
+  assert.ok(out.includes('…另 2 条本轮候选未展开'), out)
   assert.ok(out.includes('预览不改动任何内容'), out)
+  // With more than one pass's capacity, the preview says so instead of promising 150 in one turn.
+  const bigPlan = { targetMaxTurn: 1, candidates: Array.from({ length: 50 }, (_, i) => ({ seq: i + 1, turn: 1, tool: 'read', charsBefore: 2000, freedTokens: 450 })) }
+  const bigOut = formatAutoPreview(bigPlan, config)
+  assert.ok(bigOut.includes('单次请求最多清理 40 条（剩余 10 条后续分批处理）'), bigOut)
 })
 
 test('autoRuleSummary: reports the active rules compactly', () => {

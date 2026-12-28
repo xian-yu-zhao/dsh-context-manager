@@ -763,6 +763,9 @@ function pendingRecallCards(input) {
       open: '上下文管理',
       title: '上下文管理',
       subtitle: '管理当前会话的模型上下文：按条删除、按整轮删除，之后都能恢复。',
+      statVisible: '可见',
+      statPinned: '锁定',
+      statDeleted: '已删',
       close: '关闭',
       empty: '当前上下文没有可管理的消息。',
       notReady: '会话尚未就绪，请稍后再试。',
@@ -808,6 +811,8 @@ function pendingRecallCards(input) {
       confirmBatchTurns: '确认删除选中的 {count} 轮对话？',
       turnsDeleted: '已提交删除 {count} 轮对话。',
       inProgressNote: '进行中，下一次请求生效',
+      turnLockedChip: '含已锁定消息 · 整轮不可删',
+      turnLockedHint: '本轮删除范围含已锁定消息 #{seqs}，请先解锁后再删除',
       noUserMessage: '（无用户提问）',
       turnMeta: '{count} 条',
       expandSection: '展开',
@@ -818,12 +823,27 @@ function pendingRecallCards(input) {
       totalTokens: '当前总占用 ≈{tokens} tokens（估算）',
       cleanHint: '清理仅选取大体积工具/助手消息，按估算 token 降序，用户消息与最近 3 条受保护',
       autoSettings: '自动清理',
+      autoOnShort: '已开启',
+      autoOffShort: '已关闭',
       autoStateOn: '本会话：开启',
       autoStateOff: '本会话：关闭',
+      autoStateOnGlobal: '全局默认：开启',
+      autoStateOffGlobal: '全局默认：关闭',
+      autoSourceSession: '本会话自定义',
+      autoSourceGlobal: '跟随全局默认',
+      autoFollowGlobal: '开关恢复跟随全局',
       autoEnable: '开启本会话自动清理',
       autoDisable: '关闭本会话自动清理',
       autoOffNote: '关闭只影响后续自动清理，已替换的结果不会自动恢复。',
-      autoRules: '保留最近 {turns} 个已结束轮次 · 仅清理至少 {chars} 字的结果',
+      autoRules: '保留最近 {turns} 个有工具结果的轮次 · 仅清理至少 {chars} 字的结果',
+      autoWindowNote: '轮数口径：只统计已结束且有工具结果的对话轮，纯文字回复、空轮或被中止的轮次不占名额；已清理的轮不会导致窗口往前滑。0 = 刚结束的一轮在下一次请求也可清。',
+      autoTurnsLabel: '保留轮数',
+      autoTurnsUnit: '轮',
+      autoTurnsApply: '应用',
+      autoTurnsPreset: '{count} 轮',
+      autoTurnsReset: '恢复默认（{turns}）',
+      autoTurnsCustomized: '本会话已自定义保留轮数',
+      autoTurnsInvalid: '请输入 0–50 的整数',
       autoExcluded: '跳过这些工具：{tools}',
       autoPreviewAction: '预览下一轮（只读）',
       autoPreviewNote: '这是按当前会话估算的预览；设置或上下文变化后请重新预览。',
@@ -944,6 +964,9 @@ function pendingRecallCards(input) {
       open: 'Context manager',
       title: 'Context manager',
       subtitle: 'Manage the model context of this session: delete messages or whole turns, and restore them later.',
+      statVisible: 'visible',
+      statPinned: 'locked',
+      statDeleted: 'removed',
       close: 'Close',
       empty: 'There are no manageable messages in the current context.',
       notReady: 'The session is not ready yet.',
@@ -989,6 +1012,8 @@ function pendingRecallCards(input) {
       confirmBatchTurns: 'Delete the {count} selected turns?',
       turnsDeleted: 'Queued {count} turn(s) for deletion.',
       inProgressNote: 'in progress, applies next turn',
+      turnLockedChip: 'contains locked messages · turn protected',
+      turnLockedHint: 'Deletion of this turn includes locked message #{seqs}; unlock it first',
       noUserMessage: '(no user prompt)',
       turnMeta: '{count} messages',
       expandSection: 'Expand',
@@ -999,12 +1024,27 @@ function pendingRecallCards(input) {
       totalTokens: 'Current usage ≈{tokens} tokens (estimated)',
       cleanHint: 'Cleaning picks only large tool/assistant messages ranked by estimated tokens; user messages and the most recent 3 messages are protected',
       autoSettings: 'Auto-prune',
+      autoOnShort: 'On',
+      autoOffShort: 'Off',
       autoStateOn: 'This session: on',
       autoStateOff: 'This session: off',
+      autoStateOnGlobal: 'Global default: on',
+      autoStateOffGlobal: 'Global default: off',
+      autoSourceSession: 'customized for this session',
+      autoSourceGlobal: 'following global default',
+      autoFollowGlobal: 'Reset toggle to global default',
       autoEnable: 'Enable auto-prune for this session',
       autoDisable: 'Disable auto-prune for this session',
       autoOffNote: 'Turning this off only affects future pruning. Previously pruned results are not restored automatically.',
-      autoRules: 'Keeps {turns} recent finished turns · only prunes results of at least {chars} characters',
+      autoRules: 'Keeps {turns} recent finished tool turns · only prunes results of at least {chars} characters',
+      autoWindowNote: 'Only finished turns with tool results count toward the window; text-only, empty or aborted turns do not take slots, and pruned turns never slide the window forward. 0 = the just-finished turn is eligible on the next request.',
+      autoTurnsLabel: 'Keep turns',
+      autoTurnsUnit: 'turns',
+      autoTurnsApply: 'Apply',
+      autoTurnsPreset: '{count}',
+      autoTurnsReset: 'Default ({turns})',
+      autoTurnsCustomized: 'Custom turn window for this session',
+      autoTurnsInvalid: 'Enter an integer from 0 to 50',
       autoExcluded: 'Excluded tools: {tools}',
       autoPreviewAction: 'Preview next turn (read-only)',
       autoPreviewNote: 'Based on the current session. Preview again if settings or context change.',
@@ -1132,6 +1172,11 @@ function pendingRecallCards(input) {
 .dshmm-titleRow{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .dshmm-title{margin:0;font-size:15px;line-height:22px;font-weight:600;color:var(--dsw-alias-label-primary)}
 .dshmm-subtitle{margin:4px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.dshmm-statsRow{display:flex;align-items:center;gap:6px;margin-top:10px;flex-wrap:wrap}
+.dshmm-statChip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);background:color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);border:0.5px solid var(--dsw-alias-border-l1);font-variant-numeric:tabular-nums}
+.dshmm-statChip b{font-weight:600;color:var(--dsw-alias-label-primary)}
+.dshmm-statChip[data-tone="warn"]{color:var(--dsw-alias-state-warn-primary);border-color:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 25%, transparent)}
+.dshmm-statChip[data-tone="warn"] b{color:var(--dsw-alias-state-warn-primary)}
 .dshmm-close{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;flex:none}
 .dshmm-close:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);color:var(--dsw-alias-label-primary)}
 .dshmm-close:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
@@ -1154,12 +1199,21 @@ function pendingRecallCards(input) {
 .dshmm-confirm{display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:260px}
 .dshmm-confirmText{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);text-align:right}
 .dshmm-confirmActions{display:flex;align-items:center;gap:6px}
-.dshmm-small{appearance:none;border:0;border-radius:6px;padding:4px 9px;font:inherit;font-size:11px;line-height:16px;cursor:pointer;background:color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);color:var(--dsw-alias-label-primary)}
-.dshmm-small:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary) 13%, transparent)}
+.dshmm-small{display:inline-flex;align-items:center;justify-content:center;gap:4px;box-sizing:border-box;min-height:26px;appearance:none;border:0.5px solid var(--dsw-alias-border-l2);border-radius:7px;padding:3px 10px;font:inherit;font-size:11.5px;font-weight:500;line-height:18px;cursor:pointer;background:color-mix(in srgb, var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-overlay)) 85%, transparent);color:var(--dsw-alias-label-primary);transition:background .15s ease,border-color .15s ease,color .15s ease,filter .15s ease;white-space:nowrap}
+.dshmm-small:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);border-color:color-mix(in srgb, var(--dsw-alias-label-primary) 22%, transparent)}
 .dshmm-small:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
-.dshmm-small[data-danger="true"]{background:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-bg-base)}
-.dshmm-small[data-danger="true"]:hover{background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 84%, var(--dsw-alias-label-primary))}
-.dshmm-small:disabled{opacity:.55;cursor:default}
+/* Solid danger button: label-on-color is the official foreground for colored fills
+   (always white). NEVER use --dsw-alias-bg-base as a text color: wallpaper plugins
+   override bg-base to transparent !important and make the label invisible. */
+.dshmm-small[data-danger="true"]{background:var(--dsw-static-red-600,#dc2626);border-color:transparent;color:var(--dsw-alias-label-on-color,#ffffff)!important}
+.dshmm-small[data-danger="true"]:hover{background:var(--dsw-static-red-600,#dc2626);filter:brightness(1.1);color:var(--dsw-alias-label-on-color,#ffffff)!important}
+.dshmm-small.dshmm-primary{background:var(--dsw-alias-button-primary-fill,var(--dsw-alias-brand-primary));border-color:transparent;color:var(--dsw-alias-label-primary-foreground,var(--dsw-alias-label-on-color,#ffffff))!important}
+.dshmm-small.dshmm-primary:hover{background:var(--dsw-alias-button-primary-hover,var(--dsw-alias-button-primary-fill));filter:brightness(1.06);color:var(--dsw-alias-label-primary-foreground,var(--dsw-alias-label-on-color,#ffffff))!important}
+.dshmm-small.dshmm-ghostDanger{background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);border-color:color-mix(in srgb, var(--dsw-alias-state-error-primary) 28%, transparent);color:var(--dsw-alias-state-error-primary)}
+.dshmm-small.dshmm-ghostDanger:hover{background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, transparent)}
+.dshmm-small:disabled{opacity:.5;cursor:default}
+.dshmm-small:disabled:hover{filter:none}
+.dshmm-autoBtn{padding:2px 8px 2px 3px!important}
 .dshmm-empty{padding:40px 20px;text-align:center;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .dshmm-foot{padding:10px 20px;border-top:1px solid var(--dsw-alias-border-l1);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;flex:none}
 .dshmm-footCount{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
@@ -1197,22 +1251,34 @@ function pendingRecallCards(input) {
 .dshmm-filterLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}
 .dshmm-select{appearance:none;border:0.5px solid var(--dsw-alias-border-l2);border-radius:6px;padding:4px 8px;font:inherit;font-size:11px;line-height:16px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);cursor:pointer}
 .dshmm-select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dshmm-turnsInput{width:58px;min-height:26px;border-radius:7px;text-align:center}
+.dshmm-turnsActions{display:inline-flex;align-items:center;gap:6px;flex-wrap:nowrap}
+.dshmm-chipActive{background:color-mix(in srgb, var(--dsw-alias-label-primary) 14%, transparent);border-color:color-mix(in srgb, var(--dsw-alias-label-primary) 42%, transparent);color:var(--dsw-alias-label-primary);font-weight:600}
+.dshmm-preWrap{white-space:pre-wrap}
+.dshmm-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:500;line-height:16px;color:var(--dsw-alias-label-secondary);background:color-mix(in srgb, var(--dsw-alias-label-secondary) 12%, transparent);white-space:nowrap}
+.dshmm-pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.dshmm-pill[data-on="true"]{color:var(--dsw-alias-state-success-primary);background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 13%, transparent)}
+.dshmm-pill[data-custom="true"]{box-shadow:0 0 0 1px color-mix(in srgb, var(--dsw-alias-brand-primary) 30%, transparent)}
 .dshmm-filterCount{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
 .dshmm-search{appearance:none;border:0.5px solid var(--dsw-alias-border-l2);border-radius:6px;padding:4px 8px;font:inherit;font-size:11px;line-height:16px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);min-width:120px;flex:1 1 130px;max-width:220px}
 .dshmm-search:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
 .dshmm-search::placeholder{color:var(--dsw-alias-label-secondary)}
 .dshmm-hiddenHint{display:flex;align-items:center;gap:10px;margin:8px 20px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;flex:none}
 .dshmm-hiddenHint .dshmm-small{margin-left:auto;flex:none}
-.dshmm-workbench{display:flex;flex-direction:column;gap:8px;margin:8px 20px 0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);flex:none}
-.dshmm-workbenchToggle{display:flex;align-items:center;gap:6px;appearance:none;border:0;background:transparent;padding:0;margin:0;font:inherit;color:inherit;cursor:pointer;text-align:left;flex-wrap:wrap}
+.dshmm-workbench{display:flex;flex-direction:column;gap:10px;margin:10px 20px 4px;padding:12px 14px;border-radius:12px;background:color-mix(in srgb, var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-overlay)) 92%, transparent);border:0.5px solid var(--dsw-alias-border-l2);box-shadow:0 1px 2px color-mix(in srgb, #000 5%, transparent);flex:none}
+.dshmm-workbenchToggle{display:flex;align-items:center;gap:6px;appearance:none;border:0;background:transparent;padding:0;margin:0;font:inherit;font-size:12px;font-weight:600;color:inherit;cursor:pointer;text-align:left;flex-wrap:wrap}
 .dshmm-workbenchToggle:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
 .dshmm-workbenchMeta{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
 .dshmm-workbenchRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dshmm-workbenchActions{display:flex;align-items:center;gap:6px;margin-left:auto;flex-wrap:wrap}
+.dshmm-workbenchBar{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:4px;border-top:0.5px solid var(--dsw-alias-border-l1)}
 .dshmm-note{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}
 .dshmm-warn{color:var(--dsw-alias-state-warn-primary)}
 .dshmm-subhead{font-size:11px;line-height:16px;font-weight:600;color:var(--dsw-alias-label-secondary)}
-.dshmm-pre{margin:0;padding:6px 8px;border-radius:6px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:132px;overflow-y:auto;user-select:text}
+.dshmm-pre{margin:0;padding:10px 12px;border-radius:8px;background:color-mix(in srgb, var(--dsw-alias-label-primary) 4%, transparent);border:0.5px solid var(--dsw-alias-border-l1);box-shadow:inset 3px 0 0 color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, transparent);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow-y:auto;user-select:text}
+.dshmm-list::-webkit-scrollbar,.dshmm-pre::-webkit-scrollbar{width:7px;height:7px}
+.dshmm-list::-webkit-scrollbar-thumb,.dshmm-pre::-webkit-scrollbar-thumb{background:color-mix(in srgb, var(--dsw-alias-label-secondary) 28%, transparent);border-radius:999px}
+.dshmm-list::-webkit-scrollbar-track,.dshmm-pre::-webkit-scrollbar-track{background:transparent}
 .dshmm-chipLock{color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent)}
 .dshmm-chipLight{color:var(--dsw-alias-brand-primary);background:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent)}
 .dshmm-iconbtnNeutral:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);color:var(--dsw-alias-label-primary)}
@@ -1252,7 +1318,9 @@ function pendingRecallCards(input) {
     const IconUnlock = () => icon(['M7 11V8a5 5 0 0 1 9.4-2.4', 'M5 11h14v9H5z', 'M12 15v2'])
     const IconBolt = () => icon(['M13 3L5 14h6l-1 7 8-11h-6z'])
 
-    function createManager(sessions, remote) {
+    const PANEL_API_PATH = '/api/ctxmgr.panel'
+
+    function createManager(sessions, remote, httpFetch) {
       let snapshot = { open: false, sessionId: undefined }
       const listeners = new Set()
       const publish = () => {
@@ -1283,6 +1351,39 @@ function pendingRecallCards(input) {
           publish()
         },
         async executeCommand(sessionId, line) {
+          // Panel actions go over the dedicated direct HTTP API first so they do
+          // NOT write `command/run` / `command/done` lifecycle events into the
+          // session log (which DSH renders as command cards in the chat flow).
+          // SAFETY: never retry a mutation through a second transport after a
+          // response arrived or a network error occurred — a mutation that may
+          // have already run must never be executed twice. Only an explicit 404
+          // whose body is not a JSON error from this plugin (route not mounted,
+          // e.g. Host half not upgraded yet) falls back to the slash command.
+          if (typeof httpFetch === 'function') {
+            const response = await httpFetch(PANEL_API_PATH, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionId, line }),
+            })
+            if (response !== undefined && response !== null) {
+              const text = typeof response.text === 'function'
+                ? await response.text()
+                : JSON.stringify(await response.json())
+              let body
+              try { body = JSON.parse(text) } catch { body = undefined }
+              // Route not mounted yet on an un-upgraded Host: body is plain text, not our JSON object.
+              if (response.status === 404 && (body === undefined || typeof body !== 'object' || body === null || typeof body.kind !== 'string')) {
+                // Fall through to the legacy slash-command transport below.
+              } else if (body !== undefined && typeof body === 'object') {
+                return { result: body, direct: true }
+              } else {
+                // Reached a server that returned an unparseable body: report failure, never re-execute.
+                return { result: { kind: 'error', text: 'Host 返回了无法识别的响应，为防重复执行已停止自动重试。' }, direct: true }
+              }
+            } else {
+              return { result: { kind: 'error', text: '无响应；为防重复执行未自动重发。' }, direct: true }
+            }
+          }
           const commands = remote?.commands
           if (commands === undefined || typeof commands.execute !== 'function') {
             throw new Error('commands Remote is unavailable.')
@@ -1300,6 +1401,29 @@ function pendingRecallCards(input) {
             : response
           if (execution === undefined || execution === null) throw new Error('Command was not recognized.')
           return execution
+        },
+        /**
+         * Read-only queries issued by the dialog on open / background refresh.
+         * NEVER falls back to `remote.commands.execute`, because that API logs
+         * `command/run` + `command/done` and spams the chat with `ctxmgr` cards
+         * every time the user opens the panel. Returns undefined when the direct
+         * API is unavailable so callers can fall back to local window folding.
+         */
+        async queryHost(sessionId, line) {
+          if (typeof httpFetch !== 'function') return undefined
+          try {
+            const response = await httpFetch(PANEL_API_PATH, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionId, line }),
+            })
+            if (response === undefined || response === null || response.status !== 200) return undefined
+            const data = await response.json()
+            if (data === null || typeof data !== 'object' || data.kind !== 'success') return undefined
+            return data
+          } catch {
+            return undefined
+          }
         },
       }
     }
@@ -1645,7 +1769,7 @@ function pendingRecallCards(input) {
         if (typeof event?.type !== 'string' || !Number.isSafeInteger(event.seq)) continue
         if (/^(plugin:(?:context-manager|message-manager)\/(?:batch|ack|auto-setting)$|compaction\/)/.test(event.type)) {
           state = Math.max(state, event.seq)
-        } else if (/^(plugin:context-manager\/(?:pin|auto-pin)$|turn\/(?:start|end)$|tool\/result$)/.test(event.type)) {
+        } else if (/^(plugin:context-manager\/(?:pin|auto-pin)$|turn\/(?:start|end)$|step\/(?:start|end)$|tool\/result$)/.test(event.type)) {
           preview = Math.max(preview, event.seq)
         }
       }
@@ -1737,6 +1861,51 @@ function pendingRecallCards(input) {
      * takes the owning assistant message and its sibling results along.
      * @returns the full set of seqs the Host would remove.
      */
+    /**
+     * Fold lifecycle events of a session window into the currently open turn
+     * and step. `openTurn` stays set between steps of the same turn (after
+     * `step/end` and before the next `step/start`), so a running turn whose
+     * model has not produced visible items yet is still recognised as active.
+     * @returns { openTurn, openStep, sawLifecycle }.
+     */
+    function lifecycleFromEntries(entries) {
+      const result = { openTurn: undefined, openStep: undefined, sawLifecycle: false }
+      if (!Array.isArray(entries)) return result
+      for (const entry of entries) {
+        const event = entry?.event
+        if (event === null || typeof event !== 'object') continue
+        switch (event.type) {
+          case 'turn/start': {
+            result.sawLifecycle = true
+            const turn = event.data?.turn
+            result.openTurn = Number.isSafeInteger(turn) && turn >= 0 ? { turn, startSeq: event.seq } : undefined
+            result.openStep = undefined
+            break
+          }
+          case 'turn/end':
+            result.sawLifecycle = true
+            result.openTurn = undefined
+            result.openStep = undefined
+            break
+          case 'step/start': {
+            result.sawLifecycle = true
+            const step = event.data?.step
+            if (result.openTurn !== undefined && Number.isSafeInteger(step) && step >= 0) {
+              result.openStep = { turn: result.openTurn.turn, step, startSeq: event.seq }
+            }
+            break
+          }
+          case 'step/end':
+            result.sawLifecycle = true
+            result.openStep = undefined
+            break
+          default:
+            break
+        }
+      }
+      return result
+    }
+
     function expansionFor(items, selectedSeqs) {
       const bySeq = new Map(items.map((item) => [item.seq, item]))
       const chosen = new Set(selectedSeqs)
@@ -2048,6 +2217,7 @@ function pendingRecallCards(input) {
       const [cleanupStateError, setCleanupStateError] = useState(false)
       const [autoOpen, setAutoOpen] = useState(false)
       const [autoPreview, setAutoPreview] = useState(undefined)
+      const [autoTurnsDraft, setAutoTurnsDraft] = useState('1')
       const receiptBatch = status?.batchId
       const cleanupRequest = useRef(0)
       const cleanupRevision = useMemo(() => cleanupRevisions(window.entries), [window])
@@ -2073,10 +2243,11 @@ function pendingRecallCards(input) {
         if (!hasMoreRef.current) return
         const baselineSeq = maxEventSeq(entriesRef.current)
         try {
-          const execution = await manager.executeCommand(sessionId, '/ctxmgr pins')
-          const result = execution?.result !== undefined ? execution.result : execution
+          const result = typeof manager.queryHost === 'function'
+            ? await manager.queryHost(sessionId, '/ctxmgr pins')
+            : undefined
           if (result === undefined || result === null || result.kind !== 'success' || typeof result.text !== 'string') return
-          const seqs = parsePinsLine(result.text)
+          const seqs = Array.isArray(result.seqs) ? result.seqs.filter(Number.isSafeInteger) : parsePinsLine(result.text)
           if (seqs === undefined) return
           setPinsBaseline((previous) => (
             previous !== undefined && previous.baselineSeq > baselineSeq
@@ -2095,10 +2266,12 @@ function pendingRecallCards(input) {
       const refreshCleanupState = useCallback(async () => {
         const request = ++cleanupRequest.current
         try {
-          const execution = await manager.executeCommand(sessionId, '/ctxmgr ui-status')
-          const result = execution?.result !== undefined ? execution.result : execution
-          if (result?.kind !== 'success' || typeof result.text !== 'string') throw new Error('Unavailable')
-          const data = JSON.parse(result.text)
+          const result = typeof manager.queryHost === 'function'
+            ? await manager.queryHost(sessionId, '/ctxmgr ui-status')
+            : undefined
+          const data = result !== undefined && result !== null
+            ? (result.data !== undefined ? result.data : JSON.parse(result.text))
+            : undefined
           if (data?.sessionId !== sessionId || !['on', 'off'].includes(data.auto?.effective)
             || !Array.isArray(data.undo?.manual)) throw new Error('Invalid cleanup state')
           if (request !== cleanupRequest.current) return
@@ -2118,6 +2291,10 @@ function pendingRecallCards(input) {
 
       const auto = cleanupState?.auto
       const autoRulesKey = JSON.stringify([auto?.effective, auto?.visible])
+      const autoKeepTurnsValue = Number.isSafeInteger(auto?.visible?.keepRecentTurns) ? auto.visible.keepRecentTurns : undefined
+      useEffect(() => {
+        if (autoKeepTurnsValue !== undefined) setAutoTurnsDraft(String(autoKeepTurnsValue))
+      }, [autoKeepTurnsValue])
       const manualBatches = (cleanupState?.undo.manual ?? []).filter((row) => (
         validBatchId(row?.batchId) && row.op !== 'auto-prune' && row.restorableCount > 0
       ))
@@ -2212,8 +2389,10 @@ function pendingRecallCards(input) {
               ? t('cleanPreviewConsumed')
               : undefined
 
-      // Conversation turns, oldest first; the newest turn with content is the
-      // one still in progress, so deleting it is applied on the next turn.
+      // Conversation turns, oldest first. Only the turn that currently owns an
+      // open step (from the Host's `openStep`, or folded from lifecycle events
+      // in `entries` as a fallback) is marked in-progress — a finished text-only
+      // turn never is, even when it happens to be the newest turn with content.
       const turnGroups = useMemo(() => {
         const byTurn = new Map()
         for (const item of items) {
@@ -2224,11 +2403,29 @@ function pendingRecallCards(input) {
         }
         return [...byTurn.values()].sort((a, b) => a.turn - b.turn)
       }, [items])
-      const lastTurn = turnGroups.length > 0 ? turnGroups[turnGroups.length - 1].turn : undefined
+      // Local lifecycle events in the live window are the freshest source;
+      // Host `openStep` from the last ui-status read is only a paging fallback.
+      const lifecycle = useMemo(() => lifecycleFromEntries(window.entries), [window])
+      const activeOpenTurn = lifecycle.openTurn ?? (lifecycle.sawLifecycle
+        ? undefined
+        : Number.isSafeInteger(cleanupState?.openTurn)
+          ? { turn: cleanupState.openTurn }
+          : cleanupState?.openStep ? { turn: cleanupState.openStep.turn } : undefined)
+      const isTurnInProgress = (group) => activeOpenTurn !== undefined && group.turn === activeOpenTurn.turn
+      // A turn is pinned for deletion purposes when ANY seq in the Host's deletion
+      // closure of this turn's items is pinned (pinning one assistant message locks
+      // the whole tool-call group). Locked turns are never selectable in batch mode.
+      const lockedSeqsByTurn = new Map()
+      for (const group of turnGroups) {
+        const expanded = expansionFor(items, group.items.map((item) => item.seq))
+        const blocked = [...expanded].filter((seq) => pinnedSeqs.has(seq)).sort((a, b) => a - b)
+        if (blocked.length > 0) lockedSeqsByTurn.set(group.turn, blocked)
+      }
+      const selectableTurns = turnGroups.filter((group) => !lockedSeqsByTurn.has(group.turn))
       const selectedTurns = turnGroups
-        .filter((group) => selectedTurnSet.has(group.turn))
+        .filter((group) => selectedTurnSet.has(group.turn) && !lockedSeqsByTurn.has(group.turn))
         .map((group) => group.turn)
-      const allTurnsSelected = turnGroups.length > 0 && selectedTurns.length === turnGroups.length
+      const allTurnsSelected = selectableTurns.length > 0 && selectedTurns.length === selectableTurns.length
       const someTurnsSelected = selectedTurns.length > 0 && !allTurnsSelected
 
       // A preview is tied to the surface and pin state it was computed from.
@@ -2262,7 +2459,7 @@ function pendingRecallCards(input) {
         })
       }
       const toggleAllTurns = () => {
-        setSelectedTurnSet(allTurnsSelected ? new Set() : new Set(turnGroups.map((group) => group.turn)))
+        setSelectedTurnSet(allTurnsSelected ? new Set() : new Set(selectableTurns.map((group) => group.turn)))
       }
       const toggleDeleted = (tombstoneSeq, checked) => {
         setSelectedDeleted((current) => {
@@ -2349,6 +2546,27 @@ function pendingRecallCards(input) {
         } finally {
           setBusy(false)
         }
+      }
+
+      const runAutoTurns = async (rawValue) => {
+        if (busy || auto === undefined) return
+        if (rawValue !== 'default') {
+          const normalized = String(rawValue).trim()
+          if (!/^\d+$/.test(normalized) || Number(normalized) < 0 || Number(normalized) > 50) {
+            setStatus({ kind: 'error', text: t('autoTurnsInvalid') })
+            return
+          }
+          const value = Number(normalized)
+          if (value === auto.visible?.keepRecentTurns && auto.turnsOverride === true) return
+          if (value === auto.visible?.keepRecentTurns && auto.turnsOverride !== true
+            && value === auto.defaultKeepRecentTurns) {
+            setStatus({ kind: 'success', text: t('autoRules', { turns: value, chars: auto.visible?.minChars }) })
+            return
+          }
+          await runAuto(`turns ${value}`)
+          return
+        }
+        await runAuto('turns default')
       }
 
       const run = async (kind, seqs) => {
@@ -2569,6 +2787,13 @@ function pendingRecallCards(input) {
       const renderAutoSettings = () => {
         if (!autoOpen) return null
         const latest = auto?.recentRestorable
+        const enabledOverride = auto?.enabledSource === 'session' || auto?.override === true
+        const defaultTurns = Number.isSafeInteger(auto?.defaultKeepRecentTurns) ? auto.defaultKeepRecentTurns : 1
+        const currentTurns = Number.isSafeInteger(auto?.visible?.keepRecentTurns) ? auto.visible.keepRecentTurns : defaultTurns
+        const draftValue = String(autoTurnsDraft).trim()
+        const draftNumber = /^\d+$/.test(draftValue) ? Number(draftValue) : undefined
+        const draftValid = draftNumber !== undefined && draftNumber >= 0 && draftNumber <= 50
+        const turnsDirty = draftValid && (draftNumber !== currentTurns || auto?.turnsOverride !== true)
         return h('div', { className: 'dshmm-workbench', 'data-section': 'auto-prune' },
           h('h3', { className: 'dshmm-sectionTitle' }, t('autoSettings')),
           auto === undefined
@@ -2577,27 +2802,97 @@ function pendingRecallCards(input) {
                 type: 'button', className: 'dshmm-small', onClick: refreshCleanupState,
               }, t('retryStatus')) : null)
             : h(React.Fragment, null,
-              h('div', { className: 'dshmm-note' }, t(auto.effective === 'on' ? 'autoStateOn' : 'autoStateOff'),
-                ' · ', t('autoRules', { turns: auto.visible?.keepRecentTurns, chars: auto.visible?.minChars })),
+              h('div', { className: 'dshmm-workbenchRow', style: { gap: '8px' } },
+                h('span', {
+                  className: 'dshmm-pill',
+                  'data-on': auto.effective === 'on' ? 'true' : 'false',
+                  'data-custom': enabledOverride || auto.turnsOverride === true ? 'true' : 'false',
+                },
+                  t(auto.effective === 'on' ? (auto.enabledSource === 'session' || auto.source === 'session' ? 'autoStateOn' : 'autoStateOnGlobal')
+                    : (auto.enabledSource === 'session' || auto.source === 'session' ? 'autoStateOff' : 'autoStateOffGlobal'))),
+                h('span', { className: 'dshmm-note' },
+                  t('autoRules', { turns: currentTurns, chars: auto.visible?.minChars }),
+                  ' · ',
+                  t(enabledOverride || auto.turnsOverride === true ? 'autoSourceSession' : 'autoSourceGlobal')),
+              ),
               Array.isArray(auto.visible?.excludedTools) && auto.visible.excludedTools.length > 0
                 ? h('div', { className: 'dshmm-note' }, t('autoExcluded', { tools: auto.visible.excludedTools.join(', ') })) : null,
-              h('div', { className: 'dshmm-note' }, t('autoOffNote')),
-              h('div', { className: 'dshmm-workbenchActions' },
+              h('div', { className: 'dshmm-workbenchRow', 'data-row': 'auto-turns' },
+                h('span', { className: 'dshmm-filterLabel' }, t('autoTurnsLabel')),
+                h('input', {
+                  type: 'number', min: 0, max: 50, step: 1,
+                  className: 'dshmm-cleaninput dshmm-turnsInput',
+                  value: autoTurnsDraft,
+                  disabled: busy,
+                  'aria-label': t('autoTurnsLabel'),
+                  'data-field': 'auto-turns',
+                  onChange: (event) => setAutoTurnsDraft(event.target.value),
+                  onBlur: () => {
+                    if (draftValue === '') { setAutoTurnsDraft(String(currentTurns)); return }
+                    if (draftValid && turnsDirty) void runAutoTurns(draftNumber)
+                  },
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      if (draftValid && turnsDirty) void runAutoTurns(draftNumber)
+                    }
+                  },
+                }),
+                h('span', { className: 'dshmm-filterLabel' }, t('autoTurnsUnit')),
+                h('div', { className: 'dshmm-turnsActions' },
+                  h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                    [1, 2, 3, 5].map((preset) => h('button', {
+                      key: preset,
+                      type: 'button',
+                      className: preset === currentTurns ? 'dshmm-small dshmm-chipActive' : 'dshmm-small',
+                      'data-action': 'auto-turns-preset',
+                      'data-turns': String(preset),
+                      disabled: busy,
+                      onClick: () => { setAutoTurnsDraft(String(preset)); void runAutoTurns(preset) },
+                    }, t('autoTurnsPreset', { count: preset }))),
+                  ),
+                  h('button', {
+                    type: 'button', className: 'dshmm-small dshmm-primary', 'data-action': 'auto-turns-apply',
+                    disabled: busy || !draftValid || !turnsDirty,
+                    onClick: () => void runAutoTurns(draftValue),
+                  }, t('autoTurnsApply')),
+                  auto?.turnsOverride === true
+                    ? h('button', {
+                      type: 'button', className: 'dshmm-small', 'data-action': 'auto-turns-reset', disabled: busy,
+                      onClick: () => void runAutoTurns('default'),
+                    }, t('autoTurnsReset', { turns: defaultTurns }))
+                    : null,
+                ),
+              ),
+              h('div', { className: 'dshmm-note' }, t('autoWindowNote')),
+              h('div', { className: 'dshmm-note' },
+                auto?.turnsOverride === true ? `${t('autoTurnsCustomized')} · ` : '',
+                t('autoOffNote')),
+              h('div', { className: 'dshmm-workbenchBar' },
                 h('button', {
-                  type: 'button', className: 'dshmm-small', 'data-action': 'auto-switch', disabled: busy,
-                  onClick: () => runAuto(auto.effective === 'on' ? 'off' : 'on'),
+                  type: 'button', className: auto.effective === 'on' ? 'dshmm-small' : 'dshmm-small dshmm-primary',
+                  'data-action': 'auto-switch', disabled: busy,
+                  onClick: () => void runAuto(auto.effective === 'on' ? 'off' : 'on'),
                 }, t(auto.effective === 'on' ? 'autoDisable' : 'autoEnable')),
-                h('button', {
-                  type: 'button', className: 'dshmm-small', 'data-action': 'auto-preview', disabled: busy,
-                  onClick: () => runAuto('preview'),
-                }, t('autoPreviewAction')),
-                validBatchId(latest?.batchId) && latest.count > 0
-                  ? batchButton(latest.batchId, 'auto-restore', t('autoRestoreBatch', { count: latest.count })) : null,
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  enabledOverride
+                    ? h('button', {
+                      type: 'button', className: 'dshmm-small', 'data-action': 'auto-follow', disabled: busy,
+                      onClick: () => void runAuto('follow'),
+                    }, t('autoFollowGlobal'))
+                    : null,
+                  h('button', {
+                    type: 'button', className: 'dshmm-small', 'data-action': 'auto-preview', disabled: busy,
+                    onClick: () => void runAuto('preview'),
+                  }, t('autoPreviewAction')),
+                  validBatchId(latest?.batchId) && latest.count > 0
+                    ? batchButton(latest.batchId, 'auto-restore', t('autoRestoreBatch', { count: latest.count })) : null,
+                ),
               ),
               autoPreview?.revision === cleanupRevision.preview && autoPreview.rules === autoRulesKey
                 ? h(React.Fragment, null,
                   h('div', { className: 'dshmm-note' }, t('autoPreviewNote')),
-                  h('pre', { className: 'dshmm-pre', 'data-preview': 'auto' }, autoPreview.text)) : null,
+                  h('pre', { className: 'dshmm-pre dshmm-preWrap', 'data-preview': 'auto' }, autoPreview.text)) : null,
               Array.isArray(auto.recent) && auto.recent.length > 0
                 ? h('details', null,
                   h('summary', null, t('autoHistoryLabel')),
@@ -2819,19 +3114,23 @@ function pendingRecallCards(input) {
       const renderTurn = (group) => {
         const own = group.items.find((item) => item.role === 'user')
         const preview = (own ?? group.items[0])?.preview ?? ''
-        const inProgress = group.turn === lastTurn
+        const inProgress = isTurnInProgress(group)
+        const lockedSeqs = lockedSeqsByTurn.get(group.turn)
+        const turnLocked = Array.isArray(lockedSeqs) && lockedSeqs.length > 0
+        const lockedTitle = turnLocked ? t('turnLockedHint', { seqs: lockedSeqs.join('、') }) : undefined
         return h(
           'div',
-          { className: 'dshmm-row', key: `turn-${group.turn}`, 'data-role': 'user' },
+          { className: 'dshmm-row', key: `turn-${group.turn}`, 'data-role': 'user', 'data-locked': turnLocked ? 'true' : undefined },
           h(
             'label',
             { className: 'dshmm-checkWrap' },
             h('input', {
               type: 'checkbox',
               className: 'dshmm-check',
-              checked: selectedTurnSet.has(group.turn),
-              disabled: busy,
+              checked: selectedTurnSet.has(group.turn) && !turnLocked,
+              disabled: busy || turnLocked,
               'aria-label': `Select turn ${group.turn}`,
+              title: lockedTitle,
               onChange: (event) => toggleTurn(group.turn, event.target.checked),
             }),
           ),
@@ -2850,6 +3149,7 @@ function pendingRecallCards(input) {
               t('turnMeta', { count: group.items.length }),
               ` · ${t('tokenSuffix', { tokens: group.tokens.toLocaleString('en-US') })}`,
               inProgress ? ` · ${t('inProgressNote')}` : '',
+              turnLocked ? ` · ${t('turnLockedChip')}` : '',
             ),
           ),
           h(
@@ -2860,9 +3160,9 @@ function pendingRecallCards(input) {
               {
                 type: 'button',
                 className: 'dshmm-iconbtn',
-                title: t('deleteTurn'),
+                title: lockedTitle ?? t('deleteTurn'),
                 'aria-label': t('deleteTurn'),
-                disabled: busy,
+                disabled: busy || turnLocked,
                 onClick: () => {
                   setPending({ kind: 'turns', seqs: [group.turn] })
                   setStatus(undefined)
@@ -3071,6 +3371,12 @@ function pendingRecallCards(input) {
               ),
             ),
             h('p', { className: 'dshmm-subtitle' }, t('subtitle')),
+            h('div', { className: 'dshmm-statsRow' },
+              h('span', { className: 'dshmm-statChip' }, t('statVisible'), ' ', h('b', null, items.length)),
+              h('span', { className: 'dshmm-statChip' }, '≈ ', h('b', null, totalTokens.toLocaleString('en-US')), ' tok'),
+              h('span', { className: 'dshmm-statChip', 'data-tone': pinnedCount > 0 ? 'warn' : undefined }, t('statPinned'), ' ', h('b', null, pinnedCount)),
+              deleted.length > 0 ? h('span', { className: 'dshmm-statChip' }, t('statDeleted'), ' ', h('b', null, deleted.length)) : null,
+            ),
             h(
               'div',
               { className: 'dshmm-filterbar' },
@@ -3222,7 +3528,7 @@ function pendingRecallCards(input) {
                         'button',
                         {
                           type: 'button',
-                          className: 'dshmm-small',
+                          className: 'dshmm-small dshmm-primary',
                           'data-action': 'clean-preview',
                           disabled: busy,
                           onClick: runCleanPreview,
@@ -3364,7 +3670,7 @@ function pendingRecallCards(input) {
                         {
                           allSelected: allTurnsSelected,
                           someSelected: someTurnsSelected,
-                          selectableCount: turnGroups.length,
+                          selectableCount: selectableTurns.length,
                           onToggleAll: toggleAllTurns,
                         },
                         h(
@@ -3468,7 +3774,8 @@ function pendingRecallCards(input) {
                 : `${t('count', { count: items.length })} · ${t('totalTokens', { tokens: totalTokens.toLocaleString('en-US') })}${deleted.length > 0 ? ` · ${t('deletedSection')} ${deleted.length}` : ''}`,
             ),
             h('button', {
-              type: 'button', className: 'dshmm-small', 'data-action': 'auto-settings',
+              type: 'button', className: 'dshmm-small dshmm-autoBtn', 'data-action': 'auto-settings',
+              'data-on': auto?.effective === 'on' ? 'true' : 'false',
               'aria-expanded': autoOpen, onClick: () => {
                 if (!autoOpen) {
                   void refreshCleanupState()
@@ -3476,7 +3783,11 @@ function pendingRecallCards(input) {
                 }
                 setAutoOpen((value) => !value)
               },
-            }, t('autoSettings'), auto === undefined ? null : ` · ${t(auto.effective === 'on' ? 'autoStateOn' : 'autoStateOff')}`),
+            },
+              h('span', { className: 'dshmm-pill', 'data-on': auto?.effective === 'on' ? 'true' : 'false' }, t('autoSettings')),
+              auto === undefined ? null : h('span', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-secondary)' } },
+                auto.effective === 'on' ? t('autoOnShort') : t('autoOffShort')),
+            ),
             h(
               'span',
               { className: 'dshmm-footHint' },
@@ -3930,7 +4241,8 @@ function pendingRecallCards(input) {
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'context-manager: locale dictionaries')
         const t = ctx.locale.bind(NS)
-        const manager = createManager(ctx.sessions, ctx.remote)
+        const httpFetch = typeof fetch === 'function' ? fetch : undefined
+        const manager = createManager(ctx.sessions, ctx.remote, httpFetch)
         manager.translate = t
         manager.locale = ctx.locale.getLocale()?.active
 

@@ -10,9 +10,9 @@
 | Claude Code `/compact` | 把历史压成摘要 | 细节当场丢失，挑不出是哪一条 |
 | Cursor 的 Restore | 代码回到检查点 | 管的是文件，不是对话 |
 
-- 包名 `@xian-yu-zhao/dsh-context-manager` · Version: `2.1.0` · MIT
+- 包名 `@xian-yu-zhao/dsh-context-manager` · Version: `2.2.0` · MIT
 - Cordis bundle（Host + Web Client 两半），纯 JavaScript，**无需构建、无第三方依赖**
-- 声明兼容 DSH `0.2.1-rc.2` 及以上（2.0.0 已过本地自动化测试并在 `0.3.0-rc.5` 本机界面实测通过；2.1.0 已过自动化测试与 `0.3.0-rc.5` 界面验收）；全本地运行，不发网络请求、不上传数据
+- 声明兼容 DSH `0.2.1-rc.2` 及以上（1.12.0 曾在 `0.2.2-rc.5` 实测；2.0.0、2.1.0 在 `0.3.0-rc.5` 界面验收；2.2.0 在 `0.4.0-rc.1` 完成自动化与界面渲染验证）；全本地运行，不上传数据
 
 ## 为什么需要它
 
@@ -24,9 +24,9 @@
 
 | 来源 | `target` 填什么 | 说明 |
 |------|----------------|------|
-| npm（推荐） | `@xian-yu-zhao/dsh-context-manager@2.1.0` | 省略版本号则安装 npm 的 `latest` |
+| npm（推荐） | `@xian-yu-zhao/dsh-context-manager@2.2.0` | 省略版本号则安装 npm 的 `latest` |
 | GitHub | `github:xian-yu-zhao/dsh-context-manager` | 安装仓库默认分支，版本可能与 npm 不同 |
-| 本地 tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-2.1.0.tgz` | 使用 `npm pack` 生成的包 |
+| 本地 tgz | `file:C:\path\to\xian-yu-zhao-dsh-context-manager-2.2.0.tgz` | 使用 `npm pack` 生成的包 |
 | 本地目录 | `link:C:\path\to\dsh-context-manager` | 适合开发；修改 Host 侧代码后需重新加载 |
 
 装完刷新页面（F5）或重启，会话标题栏右边就会出现列表图标。
@@ -35,7 +35,7 @@
 
 ## 环境要求
 
-- DSH `0.2.1-rc.2` 及以上，且需要一个运行中的会话；兼容沿革：1.12.0 曾在 `0.2.2-rc.5` 实测；2.0.0、2.1.0 在 `0.3.0-rc.5` 本机界面实测通过。
+- DSH `0.2.1-rc.2` 及以上，且需要一个运行中的会话；2.2.0 在 `0.4.0-rc.1` 完成自动化测试与界面渲染验证。
 - 局部压缩（`compact`）需要装一个已加载的压缩后端（例如 `dsh-compaction-basic`）；其余功能不依赖它。
 
 ## 它到底好在哪
@@ -79,19 +79,25 @@
 | `/ctxmgr lighten <seq> [metadata\|head\|edges]` | 把一条普通文本工具结果变轻，默认 `metadata` |
 | `/ctxmgr batches` | 审计台账，一批一行（别名 `ledger` / `audit`） |
 | `/ctxmgr undo-batch [batchId]` | 撤回最近一批 / 指定批次（别名 `undo-last`） |
-| `/ctxmgr auto [status\|brief\|preview\|on\|off\|undo]` | 自动清理：状态、简报、预览、单会话开关、恢复最近一批 |
+| `/ctxmgr auto [status\|brief\|preview\|on\|off\|follow\|turns <0-50\|default>\|undo]` | 自动清理：状态、预览、单会话开关与保留轮数覆盖、恢复最近一批 |
 
 工具参数：`seqs`、`start` / `end`（`compact` 用）、`targetTokens`、`minCandidateTokens`（默认 `100`）、`protectRecent`（默认 `3`）、`dryRun`、`batchId`（`undo-batch` 支持前缀匹配）、`strategy`（`clean`）、`expect`（`clean`）、`mode`（`lighten`）。命令行 `--dry-run`（别名 `-d` / `dryrun` / `预览`）、`--min`、`--protect` 分别对应 `dryRun`、`minCandidateTokens`、`protectRecent`；`--expect <计划编号>` 取自 `--dry-run` 输出末尾的 `plan:...`，把执行固定到那次预览，预算、策略或上下文变化后会被拒绝并要求重新预览。模型也能调 `context_manager` 工具，旧 action 有 `list` / `list-turns` / `delete` / `delete-turns` / `restore` / `clean` / `compact` / `batches` / `undo-batch`，2.0 起 `recommend` / `pin` / `unpin` / `pins` / `lighten` 也有同名 action；工具描述写明**只在用户明确要求时使用**。
 
-**对话框**：点标题栏的列表图标就是「上下文管理」。里面有清理工作台（预算 + 策略，预览后按计划执行）、只读的规则建议、可搜索 / 按角色与工具过滤并按 token 排序的当前消息（可锁定 / 解锁、单条轻量化；**全选只选当前视图可见行**，已选但被过滤隐藏的行会提示「另有 N 条已选不在当前视图」并可一键「清除隐藏选择」）、轮次、待生效（只读）、已删除（逐条恢复、批次号、召回兜底），以及底部的「自动清理」入口。**删除只改变之后的模型输入，不是安全擦除。**
+**对话框**：点标题栏列表图标打开。含清理工作台、只读建议、可搜索过滤的当前消息（可锁定 / 轻量化，**全选只选当前视图可见行**）、轮次（**含锁定消息的整轮禁删**、仅真正未闭合轮标「进行中」）、待生效（只读）、已删除与底部「自动清理」。面板读写走宿主直连接口 `POST /api/ctxmgr.panel`，不在聊天区产生 `ctxmgr` 命令卡片；旧宿主无该接口时只读查询也绝不回退斜杠命令。**删除只改变之后的模型输入，不是安全擦除。**
 
 ## 自动清理（默认开，安静）
 
-**默认是开的。** 补丁里写 `autoPrune.enabled: false` 全局关闭，`/ctxmgr auto off` 或 `/autoprune_off` 只关当前会话。每次请求之前把 `keepRecentTurns: 1` 之外的旧工具结果**内容**换成紧凑可恢复的占位符——只改 `message.content`。默认只处理至少 1000 字的文本结果，跳过错误、非文本、`skill/write/edit/task` 和已锁定的消息。不弹卡、不发通知。
+**默认是开的。** 补丁里写 `autoPrune.enabled: false` 全局关闭，`/ctxmgr auto off` 或 `/autoprune_off` 只关当前会话。每次请求之前把 `keepRecentTurns` 保留窗口之外的旧工具结果**内容**换成紧凑可恢复的占位符——只改 `message.content`。默认只处理至少 1000 字的文本结果，跳过错误、非文本、`skill/write/edit/task` 和已锁定的消息。不弹卡、不发通知。
 
-在弹窗底部点「自动清理」查看当前会话的开关、预览和最近记录；查看不会切换开关。关闭只影响后续清理，找回已替换的结果要另行恢复。手动清理则可在结果区点「撤销本次」，或在「可撤销的手动批次」里选定一批。待执行的清理，须等它生效后才可撤销。
+**保留窗口口径**：`keepRecentTurns`（默认 1，范围 0–50）只统计已结束且当前上下文仍有 `tool/result`（含占位符）的轮次；纯文字回复、空轮、中止轮不占名额，已清理轮不会让窗口往前滑。设为 `0` 则刚结束的有工具结果轮下次请求即可清理。
 
-命令：`/ctxmgr auto status | brief | preview | on | off | undo`；亦有 `/autoprune` 系列快捷指令。`status` 区分原结果轮次和实际清理的轮次／步骤；旧记录没有清理坐标时不推测。恢复过的结果不再被后台自动清理；一趟最多写 40 个占位符。支持配置表单的宿主可在插件设置中调整规则；默认值和补丁示例见[机制与细节](docs/DETAIL.zh.md)。
+**面板自定义保留轮数（仅当前会话）**：面板底部「自动清理」区可直接设定保留轮数（输入回车/失焦/点「应用」或 `1/2/3/5 轮` 预设）、一键恢复默认轮数、开关恢复跟随全局。自定义值写入 `plugin:context-manager/auto-setting` 记录，重开 DSH 仍有效，不改全局 patch：
+
+命令：`/ctxmgr auto turns <0-50>`（设本会话轮数）· `/ctxmgr auto turns default`（轮数恢复全局默认）· `/ctxmgr auto follow`（开关恢复跟随全局，保留自定义轮数）。
+
+在弹窗底部点「自动清理」可设置本会话开关与保留轮数、预览下一轮候选、恢复最近一批或查看近期记录；「预览」不改上下文也不切开关。关闭只影响后续清理，找回已替换结果要另行恢复。手动清理可在结果区点「撤销本次」或在「可撤销的手动批次」里选定一批。撤销一批后，已进入恢复队列的墓碑会暂时从可撤销候选中排除以免重复提交；若下一回合恢复部分失败或被锁定跳过，没恢复成功的墓碑会自动重新可撤，已恢复的绝不重复恢复。
+
+命令：`/ctxmgr auto status | brief | preview | on | off | follow | turns <0-50|default> | undo`；亦有 `/autoprune` 系列快捷指令。恢复过的结果不再被后台自动清理；一趟最多写 40 个占位符。支持配置表单的宿主可在插件设置中调整全局规则；默认值和补丁示例见[机制与细节](docs/DETAIL.zh.md)。
 
 ## 转录同步
 
@@ -120,23 +126,11 @@
 
 ## 更新日志
 
+- `2.2.0` —— **不弹卡片、撤得稳、按有效轮留窗**：面板直连 `POST /api/ctxmgr.panel`，开关面板与点按钮不再往聊天区写 `command/run` 卡片；保留窗口只数有工具结果的已结束轮，面板可自定义本会话轮数与恢复跟随全局；部分恢复失败后可继续撤销剩余墓碑且不重复恢复；排队操作遇新增锁定只跳过被锁目标；含锁轮禁删；修复壁纸插件与深色主题下按钮文字不可见。
 - `2.1.0` —— **看得懂、撤得准**：面板「撤销本次」与手动批次撤销绑定完整批次号，不再误选更新的自动清理批次；自动清理增加独立详情入口（会话开关、只读预览、近期记录与指定批次恢复），并区分原结果轮次和实际清理轮次／步骤。清理窗口与默认值不变。
 - `2.0.0` —— **策略清理、只读建议、锁定与单条轻量化**：`clean --strategy space|balanced|cache`（默认 `space`；并行工具调用与结果成组、用户 / 最近 / 已锁定整组保护）；`/ctxmgr recommend` 只读建议；`pin` / `unpin` / `pins`；`lighten <seq> [metadata|head|edges]` 轻量化普通文本工具结果，可 `restore` / `undo-batch` 原位恢复。修复面板全选只作用于当前视图可见行。
 - `1.12.0` —— **静默自动清理（默认开）**：请求前把旧 `tool/result` 内容换成可恢复占位符，只改 `message.content`；默认 `enabled:true`、`keepRecentTurns:1`、`minChars:1000`，一趟最多 40 条。新增 `auto` / `auto-pin` / `auto-setting` 记录与 `/autoprune*` 快捷指令。
-- `1.11.0` —— **用户消息即时恢复 + 一批一卡**：`user/message` 恢复当场原位落地；同批次墓碑折叠成一张可展开、可一键恢复的卡（`restorableSeqs` / `partial`）。
-- `1.10.0` —— **两相召回卡**：先出「已排队」待生效卡，墓碑落地后变成可恢复卡；对话框新增只读的待生效区。
-- `1.9.0` —— **转录同步**：被删行 / 墓碑 / 恢复副本隐藏，恢复后重新出现；开关通过只追加的 `settings` 记录送到客户端。
-- `1.8.1` —— 修复 1.8.0 客户端 bundle 注册在无作用域名字下导致标题栏入口不出现；改注册作用域名，并加版本一致性守卫。
-- `1.8.0` —— 改用作用域包 `@xian-yu-zhao/dsh-context-manager`；只换安装方式，bundle id、日志格式与旧记录不动（该版 tgz 仍打旧 client id，见 1.8.1）。
-- `1.7.4` —— 修正对话框估算提示（中英双语），说明按 CJK 计价。
-- `1.7.3` —— `clean --dry-run` 预览；`/ctxmgr batches` 一批一行；CJK 感知的 token 估算；文档改写。
-- `1.7.2` —— `compact` 区间不平衡的报错补了中文解释。
-- `1.7.1` —— 修复 `/ctxmgr batches` 为空、队列游标错乱。
-- `1.7.0` —— token 计量、预算 `clean`、批次号、台账、召回指针、局部 `compact`、角色过滤下拉。
-- `1.6.0` —— 由 `dsh-message-manager` 改名 `dsh-context-manager`；旧日志仍可读。
-- `1.5.0` —— 可发布包、详情页、市场提交、npm 首发。
-- `1.4.0` —— 整轮删除（`/ctxmgr turns` / `deleteturn`）。
-- `1.3.0` —— 更早的版本见 `CHANGELOG.md`。
+- 更早版本（1.11.x 及以前）见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 许可
 

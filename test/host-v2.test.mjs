@@ -152,9 +152,12 @@ test('host refreshes both volatile settings without reinstalling', { skip: !appl
 
 test('host records auto landing coordinates and serves them through ui-status', { skip: !apply }, async () => {
   const f = fixture({ autoPrune: { enabled: true, keepRecentTurns: 1, minChars: 1000 } })
-  f.replay() // turn 2: nothing is old enough yet
+  f.replay() // turn 2 has no tool results of its own: with option B, turn 1 stays protected
   assert.equal(f.events.filter((event) => event.type === 'plugin:context-manager/auto').length, 0)
-  f.replay() // turn 3: turn 1 becomes eligible
+  // Append a tool result inside turn 2 so it becomes a tool-bearing turn, then enter turn 3.
+  f.session.append('tool/call', { callId: 't2', name: 'read', arguments: '{}', turn: 2, step: 0 })
+  f.session.append('tool/result', { turn: 2, step: 0, message: { role: 'tool', toolCallId: 't2', content: [{ type: 'text', text: 'turn-two-result-'.repeat(100) }] } }, { surfaceOp: 'append' })
+  f.replay() // turn 3: turn 2 is now the newest tool turn, so turn 1 becomes eligible
 
   const record = f.events.find((event) => event.type === 'plugin:context-manager/auto')?.data
   assert.equal(record?.turn, 1, 'the existing original-turn field is retained')
@@ -207,6 +210,70 @@ test('host records auto landing coordinates and serves them through ui-status', 
   assert.equal(off.auto.visible.enabled, false)
   assert.equal(off.auto.visible.keepRecentTurns, 1, 'turning off does not rewrite the configured window')
   assert.equal(off.auto.recentRestorable.batchId, ledger.batchId, 'disabling keeps already-created placeholders restorable')
+})
+
+test('host session keepRecentTurns override, reset and follow are durable and reflected in ui-status/preview', { skip: !apply }, async () => {
+  const f = fixture({ autoPrune: { enabled: true, keepRecentTurns: 1, minChars: 1000 } })
+  // Initial ui-status: global defaults, no overrides.
+  const initial = await uiStatus(f)
+  assert.equal(initial.auto.defaultKeepRecentTurns, 1)
+  assert.equal(initial.auto.turnsSource, 'config')
+  assert.equal(initial.auto.turnsOverride, false)
+  assert.equal(initial.auto.enabledSource, 'config')
+
+  // Set session turns to 3 while keeping toggle following global (enabled).
+  const set = await f.command('auto turns 3')
+  assert.equal(set.kind, 'success', set.text)
+  const afterTurns = await uiStatus(f)
+  assert.equal(afterTurns.auto.visible.keepRecentTurns, 3)
+  assert.equal(afterTurns.auto.defaultKeepRecentTurns, 1)
+  assert.equal(afterTurns.auto.turnsSource, 'session')
+  assert.equal(afterTurns.auto.turnsOverride, true)
+  assert.equal(afterTurns.auto.enabledSource, 'config', 'setting turns alone does not override the on/off switch')
+  assert.equal(afterTurns.auto.effective, 'on')
+  assert.match(set.text, /保留最近 3 个有工具结果的已结束轮次/)
+  assert.match((await f.command('auto preview')).text, /保留最近 3 轮/)
+
+  // Invalid values never write records.
+  const beforeCount = f.events.length
+  assert.equal((await f.command('auto turns 51')).kind, 'error')
+  assert.equal((await f.command('auto turns -1')).kind, 'error')
+  assert.equal((await f.command('auto turns abc')).kind, 'error')
+  assert.equal(f.events.length, beforeCount)
+
+  // Reset turns to follow global default.
+  await f.command('auto turns default')
+  const afterReset = await uiStatus(f)
+  assert.equal(afterReset.auto.visible.keepRecentTurns, 1)
+  assert.equal(afterReset.auto.turnsSource, 'config')
+  assert.equal(afterReset.auto.turnsOverride, false)
+
+  // Override turns to 0 and override enabled off; turning them back off/on must not clobber turns.
+  await f.command('auto turns 0')
+  await f.command('auto off')
+  await f.command('auto on')
+  const both = await uiStatus(f)
+  assert.equal(both.auto.visible.keepRecentTurns, 0)
+  assert.equal(both.auto.turnsOverride, true)
+
+  // `follow` resets only the enabled switch, leaving custom turn count intact.
+  await f.command('auto off')
+  await f.command('auto follow')
+  const followed = await uiStatus(f)
+  assert.equal(followed.auto.effective, 'on', 'global default is enabled')
+  assert.equal(followed.auto.enabledSource, 'config')
+  assert.equal(followed.auto.turnsOverride, true)
+  assert.equal(followed.auto.visible.keepRecentTurns, 0)
+
+  // Flipping global config to enabled:false after follow must disable this session again.
+  // (Simulated by a second fixture with global false and a replayed auto-setting log.)
+  const offGlobal = fixture({ autoPrune: { enabled: false, keepRecentTurns: 4, minChars: 1000 } })
+  for (const e of f.events.filter((ev) => ev.type === 'plugin:context-manager/auto-setting')) {
+    offGlobal.session.append(e.type, e.data)
+  }
+  const replayed = await uiStatus(offGlobal)
+  assert.equal(replayed.auto.effective, 'off', 'following global switch picks up the new global default')
+  assert.equal(replayed.auto.visible.keepRecentTurns, 0, 'session turn override survives log replay across restarts')
 })
 
 test('host precise manual undo beats a newer auto batch; full auto id works through undo-batch', { skip: !apply }, async () => {
@@ -362,4 +429,335 @@ test('host partial single restore then undo-batch of the full auto id preserves 
   ui = await uiStatus(f)
   assert.equal(ui.auto.recentRestorable.batchId, null)
   assert.equal(ui.auto.recentRestorable.count, 0)
+})
+
+test('fix 1: undo ledger row does not hide surviving tombstones; partial or failed queued restore stays undoable', { skip: !apply }, async () => {
+  const f = fixture({ autoPrune: { enabled: false } })
+  const addGroup = (turn, prefix) => {
+    f.session.append('turn/start', { turn })
+    f.session.append('step/start', { turn, step: 0 })
+    const cid = `${prefix}-call`
+    f.session.append('assistant/message', { turn, step: 0, message: { role: 'assistant', content: [{ type: 'tool-call', id: cid, name: 'read', arguments: '{}' }] } }, { surfaceOp: 'append' })
+    f.session.append('tool/call', { callId: cid, name: 'read', arguments: '{}', turn, step: 0 })
+    const tr = f.session.append('tool/result', { turn, step: 0, message: { role: 'tool', toolCallId: cid, content: [{ type: 'text', text: `output ${prefix}` }] } }, { surfaceOp: 'append' })
+    f.session.append('step/end', { turn, step: 0 })
+    f.session.append('turn/end', { turn })
+    return tr
+  }
+  const r1 = addGroup(2, 'g2')
+  const r2 = addGroup(3, 'g3')
+  // Find owner assistant seqs of the three tool results so all three tool groups are deleted.
+  const ownerOf = (callId) => f.events.find((e) => e.type === 'assistant/message' && Array.isArray(e.data?.message?.content)
+    && e.data.message.content.some((b) => b.type === 'tool-call' && b.id === callId))?.seq
+  const a1Seq = ownerOf(r1.data.message.toolCallId)
+  const a2Seq = ownerOf(r2.data.message.toolCallId)
+  const del = await f.command(`delete ${f.owner.seq},${a1Seq},${a2Seq}`)
+  assert.equal(del.kind, 'success', del.text)
+  const batchId = batchIdFromText(del.text)
+  assert.ok(batchId)
+  f.replay()
+  const afterDel = await uiStatus(f)
+  const entry = afterDel.undo.manual.find((row) => row.batchId === batchId)
+  assert.ok(entry, 'manual batch becomes undoable once tombstones land')
+  assert.equal(entry.restorableSeqs.length, 3)
+
+  const undo1 = await f.command(`undo-batch ${batchId}`)
+  assert.equal(undo1.kind, 'success', undo1.text)
+  assert.match(undo1.text, /已加入恢复队列|下一回合生效/)
+  const midUndo = await uiStatus(f)
+  assert.equal(midUndo.undo.manual.some((row) => row.batchId === batchId), false,
+    'fully queued restore is not re-offered for duplicate undo before it lands')
+
+  const pendings = f.events.filter((e) => e.type === 'plugin:context-manager/pending' && e.data.op === 'restore')
+  assert.equal(pendings.length, 3)
+  f.session.append('plugin:context-manager/ack', { pendingSeq: pendings[0].seq, result: 'failed', detail: 'simulated lock race' })
+  f.replay()
+
+  const afterPartial = await uiStatus(f)
+  const survivor = afterPartial.undo.manual.find((row) => row.batchId === batchId)
+  assert.ok(survivor, 'the failed restore leaves a surviving tombstone that MUST remain undoable')
+  assert.equal(survivor.restorableCount, 1)
+  assert.deepEqual(survivor.restorableSeqs, [pendings[0].data.targetSeq])
+
+  const undo2 = await f.command(`undo-batch ${batchId}`)
+  assert.equal(undo2.kind, 'success', undo2.text)
+  f.replay()
+  assert.equal((await uiStatus(f)).undo.manual.some((row) => row.batchId === batchId), false, 'once truly restored, batch leaves candidates')
+})
+
+test('fix 2: queued clean skips newly-pinned groups without failing the whole clean', { skip: !apply }, async () => {
+  const f = fixture({ autoPrune: { enabled: false } })
+  f.session.append('turn/start', { turn: 2 })
+  f.session.append('step/start', { turn: 2, step: 0 })
+  const u1 = f.session.append('assistant/message', { turn: 2, step: 0, message: { role: 'assistant', content: [{ type: 'text', text: 'assistant exploration summary alpha block '.repeat(60) }] } }, { surfaceOp: 'append' })
+  f.session.append('step/end', { turn: 2, step: 0 })
+  f.session.append('turn/end', { turn: 2 })
+  // u2 lives inside the open step of turn 3, so deleting it must queue until replay.
+  f.session.append('turn/start', { turn: 3 })
+  f.session.append('step/start', { turn: 3, step: 0 })
+  const u2 = f.session.append('assistant/message', { turn: 3, step: 0, message: { role: 'assistant', content: [{ type: 'text', text: 'assistant exploration summary beta block '.repeat(60) }] } }, { surfaceOp: 'append' })
+  const clean = await f.command('clean 2000 --protect 0 --dry-run')
+  assert.equal(clean.kind, 'success')
+  const idMatch = clean.text.match(/plan:([a-f0-9]{32})/)
+  assert.ok(idMatch)
+  const queued = await f.command(`clean 2000 --protect 0 --expect ${idMatch[1]}`)
+  assert.equal(queued.kind, 'success', queued.text)
+  const batchId = batchIdFromText(queued.text)
+  assert.ok(batchId, queued.text)
+
+  await f.command(`pin ${u2.seq}`)
+  f.replay()
+
+  assert.ok(!f.nodes.includes(u1.seq), 'unlocked target from the queued clean is deleted')
+  assert.ok(f.nodes.includes(u2.seq), 'newly locked target survives without failing the clean')
+  const ledger = f.events.filter((e) => e.type === 'plugin:context-manager/batch' && e.data.batchId === batchId)
+  assert.ok(ledger.some((row) => row.data.result === 'applied'), 'applied fragment is recorded')
+  assert.ok(ledger.some((row) => row.data.result === 'skipped' && /已锁定/.test(row.data.reason)), 'skipped fragment cites the lock')
+  const acks = f.events.filter((e) => e.type === 'plugin:context-manager/ack')
+  assert.ok(acks.every((a) => a.data.result !== 'failed'), 'no queued target fails merely because of a lock')
+})
+
+test('fix 2b: fully queued multi-group delete and delete-turn skip only the newly-pinned groups', { skip: !apply }, async () => {
+  const f = fixture({ autoPrune: { enabled: false } })
+  // Create two separate assistant tool groups inside the CURRENT open turn 4 so both must queue.
+  f.session.append('turn/start', { turn: 4 })
+  f.session.append('step/start', { turn: 4, step: 0 })
+  const mkGroup = (name, label) => {
+    const cid = `c-${label}`
+    const owner = f.session.append('assistant/message', { turn: 4, step: 0, message: { role: 'assistant', content: [{ type: 'tool-call', id: cid, name, arguments: '{}' }] } }, { surfaceOp: 'append' })
+    f.session.append('tool/call', { callId: cid, name, arguments: '{}', turn: 4, step: 0 })
+    const tr = f.session.append('tool/result', { turn: 4, step: 0, message: { role: 'tool', toolCallId: cid, content: [{ type: 'text', text: `big result ${label}` }] } }, { surfaceOp: 'append' })
+    return { owner: owner.seq, result: tr.seq }
+  }
+  const g1 = mkGroup('read', 'g1')
+  const g2 = mkGroup('grep', 'g2')
+  // Also create an older turn 5? No: turn 4 is open; make turn 5 not exist yet.
+  // Queue deletion of both owners (user messages stay unlocked so turn deletion can test partial skip too).
+  const del = await f.command(`delete ${g1.owner},${g2.owner}`)
+  assert.equal(del.kind, 'success')
+  assert.match(del.text, /已排队/)
+
+  // Pin the assistant owner of group 2 AFTER enqueue.
+  await f.command(`pin ${g2.owner}`)
+  f.replay()
+  assert.ok(!f.nodes.includes(g1.owner) && !f.nodes.includes(g1.result), 'unlocked tool group 1 is removed on replay')
+  assert.ok(f.nodes.includes(g2.owner) && f.nodes.includes(g2.result), 'newly locked tool group 2 survives intact')
+  const acks = f.events.filter((e) => e.type === 'plugin:context-manager/ack')
+  assert.ok(acks.every((a) => a.data.result === 'skipped' || a.data.result === 'applied'), 'lock skip is reported as skipped, never failed')
+})
+
+test('fix 2c: queued lighten locked after enqueue is acked skipped with a skipped ledger row', { skip: !apply }, async () => {
+  const f = fixture({ autoPrune: { enabled: false } })
+  // Turn 1 already ended -> lighten on older turn applies immediately unless open step?
+  // Put a large tool result inside an open turn so lighten queues.
+  f.session.append('turn/start', { turn: 7 })
+  f.session.append('step/start', { turn: 7, step: 0 })
+  const cid = 'light-call'
+  f.session.append('assistant/message', { turn: 7, step: 0, message: { role: 'assistant', content: [{ type: 'tool-call', id: cid, name: 'read', arguments: '{}' }] } }, { surfaceOp: 'append' })
+  f.session.append('tool/call', { callId: cid, name: 'read', arguments: '{}', turn: 7, step: 0 })
+  const tr = f.session.append('tool/result', { turn: 7, step: 0, message: { role: 'tool', toolCallId: cid, content: [{ type: 'text', text: '0123456789'.repeat(400) }] } }, { surfaceOp: 'append' })
+  const res = await f.command(`lighten ${tr.seq} edges`)
+  assert.equal(res.kind, 'success', res.text)
+  await f.command(`pin ${tr.seq}`)
+  f.replay()
+  assert.ok(f.nodes.includes(tr.seq), 'locked tool result is untouched')
+  const skippedLedger = f.events.filter((e) => e.type === 'plugin:context-manager/batch' && e.data.op === 'lighten' && e.data.result === 'skipped')
+  assert.ok(skippedLedger.length >= 1, 'a skipped ledger entry explains the lock skip')
+  assert.ok(acksAreNotFailed(f), 'ack is skipped rather than failed')
+})
+
+function acksAreNotFailed(f) {
+  return f.events.filter((e) => e.type === 'plugin:context-manager/ack').every((e) => e.data.result !== 'failed')
+}
+
+test('direct panel HTTP API runs queries and mutations without writing command/run or command/done cards', { skip: !apply }, async () => {
+  const events = []
+  const nodes = []
+  const session = {
+    id: 'session-http-test',
+    surface: { nodes },
+    snapshotEvents: (offset = 0) => events.slice(offset),
+    eventAt: (seq) => events.find((e) => e.seq === seq),
+    append(type, data, options) {
+      const ev = { seq: events.length + 1, time: 1700000000000 + events.length, type, data, ...options }
+      events.push(ev)
+      if (options?.surfaceOp?.op === 'replace') {
+        const s = nodes.indexOf(options.surfaceOp.startSeq)
+        nodes.splice(s, 1, ev.seq)
+      } else if (options?.surfaceOp === 'append') nodes.push(ev.seq)
+      return ev
+    },
+  }
+  let registeredRoute
+  const fakeConnection = { fetch: { register: async (route) => { registeredRoute = route; return () => {} } } }
+  const agent = { id: session.id, ctx: { on() { return () => {} } } }
+  const fakeCtx = {
+    get(name) { return name === 'connection' ? fakeConnection : undefined },
+    sessions: { get: (id) => id === session.id ? session : undefined, list: () => [session] },
+    agents: { get: (id) => id === agent.id ? agent : undefined, list: () => [agent] },
+    commands: { register() { return () => {} } },
+    tools: { register() { return () => {} } },
+    effect: (fn) => { fn(); return () => {} },
+    on: () => () => {},
+    logger: { warn() {}, info() {} },
+  }
+  apply(fakeCtx, { autoPrune: { enabled: true, keepRecentTurns: 1 } })
+  assert.ok(registeredRoute !== undefined, 'panel route must register when connection.fetch is available')
+  assert.equal(registeredRoute.path, '/api/ctxmgr.panel')
+  assert.deepEqual(registeredRoute.methods, ['POST'])
+
+  const post = async (line) => {
+    const req = new Request('http://localhost/api/ctxmgr.panel', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: session.id, line }),
+    })
+    const res = await registeredRoute.fetch(req)
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+
+  const beforeSeq = events.length
+  const pinsRes = await post('/ctxmgr pins')
+  assert.equal(pinsRes.kind, 'success')
+  assert.deepEqual(pinsRes.seqs, [])
+  const statusRes = await post('/ctxmgr ui-status')
+  assert.equal(statusRes.kind, 'success')
+  assert.equal(statusRes.data.sessionId, session.id)
+  assert.equal(statusRes.data.auto.visible.keepRecentTurns, 1)
+
+  const turnRes = await post('/ctxmgr auto turns 4')
+  assert.equal(turnRes.kind, 'success')
+  assert.equal((await post('/ctxmgr ui-status')).data.auto.visible.keepRecentTurns, 4)
+
+  const newEvents = events.slice(beforeSeq)
+  assert.ok(newEvents.length > 0, 'mutations still append their own plugin:* bookkeeping records')
+  assert.equal(newEvents.filter((e) => e.type === 'command/run' || e.type === 'command/done').length, 0,
+    'direct panel API must never write command/run or command/done into the chat log')
+
+  const badRes = await registeredRoute.fetch(new Request('http://localhost/api/ctxmgr.panel', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'nonexistent', line: '/ctxmgr pins' }),
+  }))
+  assert.equal(badRes.status, 404)
+
+  // Oversized Content-Length is rejected before buffering/parsing JSON (413),
+  // and lines without a `/ctxmgr` prefix are still accepted.
+  const bigRes = await registeredRoute.fetch(new Request('http://localhost/api/ctxmgr.panel', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'content-length': '999999' },
+    body: JSON.stringify({ sessionId: session.id, line: '/ctxmgr pins' }),
+  }))
+  assert.equal(bigRes.status, 413)
+  const bareRes = await post('pins')
+  assert.equal(bareRes.kind, 'success')
+})
+
+test('mixed restore and queued delete-turn without agent scope leave zero side effects; auto preview uses openTurn between steps', { skip: !apply }, async () => {
+  const f = fixture({ autoPrune: { enabled: true, keepRecentTurns: 1, minChars: 1000 } })
+  // Add a user tombstone via a real delete (queued, then applied on replay).
+  const extraUser = f.session.append('user/message', { message: { role: 'user', content: [{ type: 'text', text: 'second user' }] } }, { surfaceOp: 'append' })
+  f.session.append('turn/start', { turn: 50 })
+  f.session.append('step/start', { turn: 50, step: 0 })
+  const tombRes = await f.command(`delete ${extraUser.seq}`)
+  assert.equal(tombRes.kind, 'success', tombRes.text)
+  f.replay() // turn 51 completes; extraUser tombstone now on surface
+  const tombstoneEvent = f.events.filter((e) => e.type === 'developer/message').pop()
+  assert.ok(tombstoneEvent !== undefined)
+  const tombSeq = tombstoneEvent.seq
+  assert.ok(f.nodes.includes(tombSeq), 'tombstone is on the surface')
+
+  // Also queue an assistant delete so we have a queued restore candidate.
+  s2lessAssistantFixture(f)
+  function s2lessAssistantFixture(fx) {
+    fx.session.append('turn/start', { turn: 52 })
+    fx.session.append('step/start', { turn: 52, step: 0 })
+    fx.session.append('assistant/message', { turn: 52, step: 0, message: { role: 'assistant', content: [{ type: 'text', text: 'reply to delete' }] } }, { surfaceOp: 'append' })
+    fx.session.append('step/end', { turn: 52, step: 0 })
+    fx.session.append('turn/end', { turn: 52 })
+  }
+  const turnTwoAssistant = f.events.find((e) => e.type === 'assistant/message' && e.data?.turn === 52)
+  assert.ok(turnTwoAssistant !== undefined)
+  await f.command(`delete ${turnTwoAssistant.seq}`)
+  f.replay()
+  const assistantTomb = f.events.filter((e) => e.type === 'developer/message' && e.seq !== tombSeq).pop()
+  assert.ok(assistantTomb !== undefined)
+
+  // Build an isolated session with the same log events but an agent whose
+  // context has NO request-scope listener capability, so ensureAgentListener fails.
+  const events2 = f.events.map((e) => ({ ...e }))
+  const nodes2 = [...f.nodes]
+  const s2 = {
+    id: 'no-listener-session', surface: { nodes: nodes2 },
+    snapshotEvents: (offset = 0) => events2.slice(offset),
+    eventAt: (seq) => events2.find((e) => e.seq === seq),
+    append(type, data, options) {
+      const ev = { seq: events2.length + 1, time: 1700000000000 + events2.length, type, data, ...options }
+      events2.push(ev)
+      if (options?.surfaceOp?.op === 'replace') {
+        const start = nodes2.indexOf(options.surfaceOp.startSeq)
+        const end = nodes2.indexOf(options.surfaceOp.endSeq)
+        nodes2.splice(start, end - start + 1, ev.seq)
+      } else if (options?.surfaceOp === 'append') nodes2.push(ev.seq)
+      return ev
+    },
+  }
+  let command2
+  const agentNoScope = { id: s2.id, ctx: {} }
+  const fakeCtx2 = {
+    sessions: { get: () => s2, list: () => [s2] },
+    agents: { get: () => agentNoScope, list: () => [agentNoScope] },
+    commands: { register(spec) { if (spec.name === 'ctxmgr') command2 = (rawInput) => spec.handler({ rawInput, agent: agentNoScope }); return () => {} } },
+    tools: { register() { return () => {} } },
+    get: (key) => key === 'sessionQuery' ? { readSurface: async () => ({ events: nodes2.map(s2.eventAt) }) } : undefined,
+    effect: (fn) => fn(), on: () => () => {}, logger: { warn() {} },
+  }
+  apply(fakeCtx2, { autoPrune: { enabled: true, keepRecentTurns: 1, minChars: 1000 } })
+
+  const pendingBefore = events2.filter((e) => e.type === 'plugin:context-manager/pending').length
+  const userOnSurfaceBefore = nodes2.includes(extraUser.seq)
+  const batchBefore = events2.filter((e) => e.type === 'plugin:context-manager/batch').length
+  const mixedRes = await command2(`restore ${tombSeq},${assistantTomb.seq}`)
+  assert.equal(mixedRes.kind, 'error')
+  assert.equal(events2.filter((e) => e.type === 'plugin:context-manager/pending').length, pendingBefore, 'no pending restore record written')
+  assert.equal(nodes2.includes(extraUser.seq), userOnSurfaceBefore, 'instant user restore did not run half-way')
+  assert.equal(events2.filter((e) => e.type === 'plugin:context-manager/batch').length, batchBefore, 'no undo batch ledger written')
+
+  // delete-turn queued path without agent scope must also write nothing.
+  const delTurnBefore = events2.filter((e) => e.type === 'plugin:context-manager/pending').length
+  const delTurnRes = await command2('deleteturn 1')
+  // If turn 1 is already on an open step it errors for open-step; verify no partial pending record when it targets the queue branch.
+  if (delTurnRes.kind === 'error') {
+    assert.equal(events2.filter((e) => e.type === 'plugin:context-manager/pending').length, delTurnBefore)
+  }
+
+  // auto preview between step/end and turn/end must treat the open turn as open:
+  // turn 51 already ended, turn 60 opened, produced a tool result and closed step 0 (no turn/end).
+  s2.append('turn/start', { turn: 60 })
+  s2.append('step/start', { turn: 60, step: 0 })
+  const asst60 = s2.append('assistant/message', { turn: 60, step: 0, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c60', name: 'read', arguments: '{}' }] } }, { surfaceOp: 'append' })
+  s2.append('tool/call', { callId: 'c60', name: 'read', arguments: '{}', turn: 60, step: 0 })
+  const tr60 = s2.append('tool/result', { turn: 60, step: 0, message: { role: 'tool', toolCallId: 'c60', content: [{ type: 'text', text: 'z'.repeat(2000) }] } }, { surfaceOp: 'append' })
+  s2.append('step/end', { turn: 60, step: 0 })
+  void asst60
+  void tr60
+  void pendingBefore
+
+  // Reload clean instance on s2 with a working listener so preview executes.
+  let previewCommand
+  let previewRequest
+  const agentOk = { id: s2.id, ctx: { on(_n, h) { previewRequest = h; return () => {} } } }
+  apply({
+    sessions: { get: () => s2, list: () => [s2] },
+    agents: { get: () => agentOk, list: () => [agentOk] },
+    commands: { register(spec) { if (spec.name === 'ctxmgr') previewCommand = (raw) => spec.handler({ rawInput: raw, agent: agentOk }); return () => {} } },
+    tools: { register() { return () => {} } },
+    get: fakeCtx2.get, effect: (fn) => fn(), on: () => () => {}, logger: { warn() {} },
+  }, { autoPrune: { enabled: true, keepRecentTurns: 1, minChars: 1000 } })
+  void previewRequest
+  const pv = await previewCommand('auto preview')
+  assert.equal(pv.kind, 'success')
+  assert.ok(!pv.text.includes('turn 60') || !pv.text.includes(`#${tr60.seq}`), 'open turn 60 tool result must NOT be listed as a prune candidate in preview')
+  // Real pass with currentTurn = 60 also keeps turn 60's tool result untouched.
+  s2.append('step/start', { turn: 60, step: 1 })
+  previewRequest({ agent: agentOk, turn: 60, step: 1 }, () => {})
+  assert.ok(nodes2.includes(tr60.seq), 'real pass keeps open-turn tool result; preview and pass agree')
 })

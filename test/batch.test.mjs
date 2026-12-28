@@ -275,16 +275,24 @@ test('manualUndoCandidates: live applied manual batches only, newest first, real
     ledger({ recordSeq: 165, batchId: 'already-restored-batch', op: 'delete', tombstoneSeqs: [35], count: 1, result: 'applied' }),
     ledger({ recordSeq: 170, batchId: 'new-lighten', op: 'lighten', tombstoneSeqs: [34], count: 1, result: 'applied' }),
   ]
+  // `undone-batch` has an `op:'undo'` ledger row but its tombstone #32 is still on
+  // the surface and NOT in pendingRestoreSeqs (e.g. queued restore failed):
+  // it must STAY in the undo candidates. When its restore is in the queue,
+  // passing pendingRestoreSeqs [32] temporarily hides #32 from re-undoing.
   const candidates = manualUndoCandidates(batches, [30, 31, 32, 33, 34, 99])
-  assert.deepEqual(candidates.map((entry) => entry.batchId), ['new-lighten', 'manual-clean-full'])
+  assert.deepEqual(candidates.map((entry) => entry.batchId), ['new-lighten', 'undone-batch', 'manual-clean-full'])
   assert.equal(candidates[0].op, 'lighten')
   assert.equal(candidates[0].count, 1)
   assert.equal(candidates[0].restorableCount, 1)
-  assert.equal(candidates[1].op, 'clean')
-  assert.equal(candidates[1].count, 3, 'skipped absorbed rows do not inflate the applied message count')
-  assert.equal(candidates[1].restorableCount, 1)
-  assert.deepEqual(candidates[1].restorableSeqs, [30])
+  const cleanCandidate = candidates.find((entry) => entry.batchId === 'manual-clean-full')
+  assert.equal(cleanCandidate.op, 'clean')
+  assert.equal(cleanCandidate.count, 3, 'skipped absorbed rows do not inflate the applied message count')
+  assert.equal(cleanCandidate.restorableCount, 1)
+  assert.deepEqual(cleanCandidate.restorableSeqs, [30])
   assert.equal(candidates.some((entry) => entry.batchId === 'auto-only-batch'), false, 'auto-prune has its own restore path')
+  const whileQueued = manualUndoCandidates(batches, [30, 31, 32, 33, 34, 99], [32])
+  assert.deepEqual(whileQueued.map((entry) => entry.batchId), ['new-lighten', 'manual-clean-full'],
+    'a tombstone already queued for restore is not offered for a duplicate undo until its restore ack settles')
 })
 
 test('manualUndoCandidates: empty, fully restored, malformed ledgers are safe', () => {
@@ -293,7 +301,7 @@ test('manualUndoCandidates: empty, fully restored, malformed ledgers are safe', 
   assert.deepEqual(manualUndoCandidates([ledger({ tombstoneSeqs: [7], result: 'applied' })], []), [])
 })
 
-test('latestRestorableAutoBatch: skips empty newer batches and respects undo records', () => {
+test('latestRestorableAutoBatch: skips empty newer batches and relies on live/queued tombstones', () => {
   const batches = [
     ledger({ recordSeq: 160, batchId: 'auto-old', op: 'auto-prune', tombstoneSeqs: [33, 34], count: 2, result: 'applied' }),
     ledger({ recordSeq: 180, batchId: 'auto-new-empty', op: 'auto-prune', tombstoneSeqs: [35], count: 1, result: 'applied' }),
@@ -305,5 +313,8 @@ test('latestRestorableAutoBatch: skips empty newer batches and respects undo rec
   assert.equal(latestRestorableAutoBatch(batches, [35]).batchId, 'auto-new-empty', 'a live record in the newer batch is restorable')
   assert.equal(latestRestorableAutoBatch(batches, [36]), undefined, 'no live tombstone means no restorable batch')
   const undone = [...batches, ledger({ recordSeq: 190, batchId: 'undo-auto', op: 'undo', reason: 'auto-old', tombstoneSeqs: [], result: 'applied' })]
-  assert.equal(latestRestorableAutoBatch(undone, [33, 34])?.batchId, undefined)
+  assert.equal(latestRestorableAutoBatch(undone, [33, 34])?.batchId, 'auto-old',
+    'surviving tombstones stay undoable even after a queued undo ledger row')
+  assert.equal(latestRestorableAutoBatch(undone, [33, 34], [33, 34])?.batchId, undefined,
+    'while their restore is queued they are not offered for a duplicate undo')
 })

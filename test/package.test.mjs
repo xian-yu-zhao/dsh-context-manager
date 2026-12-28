@@ -45,6 +45,14 @@ test('README version line matches package.json', () => {
   assert.equal(match[1], pkg.version, 'README Version must equal package.json version')
 })
 
+test('README.en.md version line and install examples match package.json', () => {
+  const readme = readFileSync(join(root, 'README.en.md'), 'utf8')
+  const match = readme.match(/Version:\s*`([^`]+)`/)
+  assert.ok(match, 'README.en.md metadata should declare a Version')
+  assert.equal(match[1], pkg.version, 'README.en.md Version must equal package.json version')
+  assert.ok(readme.includes(`@xian-yu-zhao/dsh-context-manager@${pkg.version}`), 'README.en.md install example must use current version')
+})
+
 test('CHANGELOG documents the current version', () => {
   const changelog = readFileSync(join(root, 'CHANGELOG.md'), 'utf8')
   assert.ok(changelog.includes('## ' + pkg.version), 'CHANGELOG needs a "## ' + pkg.version + '" section')
